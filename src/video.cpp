@@ -36,6 +36,13 @@ extern "C" {
 #include "sync.h"
 #include "video.h"
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  #include "console/cuda_hud.h"
+  #include "console/profiles.h"
+  #include "platform/linux/console.h"
+  #include "platform/linux/console_v4l2.h"
+#endif
+
 #ifdef _WIN32
 extern "C" {
   #include <libavutil/hwcontext_d3d11va.h>
@@ -221,6 +228,30 @@ namespace video {
    */
   util::Either<avcodec_buffer_t, int> vulkan_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *);
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  /** @brief Copy a matching NV12 image to an NV12 or planar 4:2:0 software encoder frame. */
+  static bool copy_console_nv12(const AVFrame &source, AVFrame &destination) {
+    if ((destination.format != AV_PIX_FMT_NV12 && destination.format != AV_PIX_FMT_YUV420P) || av_frame_make_writable(&destination) < 0) {
+      return false;
+    }
+    if (destination.format == AV_PIX_FMT_NV12) {
+      return av_frame_copy(&destination, &source) == 0;
+    }
+
+    av_image_copy_plane(destination.data[0], destination.linesize[0], source.data[0], source.linesize[0], source.width, source.height);
+    for (int row = 0; row < source.height / 2; ++row) {
+      const auto *uv = source.data[1] + static_cast<std::ptrdiff_t>(row) * source.linesize[1];
+      auto *u = destination.data[1] + static_cast<std::ptrdiff_t>(row) * destination.linesize[1];
+      auto *v = destination.data[2] + static_cast<std::ptrdiff_t>(row) * destination.linesize[2];
+      for (int col = 0; col < source.width / 2; ++col) {
+        u[col] = uv[col * 2];
+        v[col] = uv[col * 2 + 1];
+      }
+    }
+    return true;
+  }
+#endif
+
   int avcodec_software_encode_device_t::convert(platf::img_t &img) {
     // If we need to add aspect ratio padding, we need to scale into an intermediate output buffer
     bool requires_padding = (sw_frame->width != sws_output_frame->width || sw_frame->height != sws_output_frame->height);
@@ -230,7 +261,41 @@ namespace video {
     // KMS/DMABUF captures deliver BGR0 (4 bytes per pixel). The capture
     // backend reports bytes per pixel in img.pixel_pitch; fall back to the row
     // pitch heuristic when it is unavailable.
-    const auto pixel_pitch = img.pixel_pitch > 0 ? img.pixel_pitch : (img.row_pitch / std::max(img.width, 1));
+    auto *input_data = img.data;
+    auto input_stride = img.row_pitch;
+    auto pixel_pitch = img.pixel_pitch > 0 ? img.pixel_pitch : (img.row_pitch / std::max(img.width, 1));
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    std::shared_ptr<platf::console::video_pixels_t> converted;
+    if (const auto *native = platf::console::native_nv12(img)) {
+      const bool matched = !requires_padding && native->width == sw_frame->width && native->height == sw_frame->height &&
+                           native->colorspace.colorspace == colorspace.colorspace && native->colorspace.full_range == colorspace.full_range && native->colorspace.bit_depth == colorspace.bit_depth;
+      if (matched) {
+        AVFrame source {};
+        source.format = AV_PIX_FMT_NV12;
+        source.width = native->width;
+        source.height = native->height;
+        source.data[0] = img.data;
+        source.data[1] = img.data + static_cast<std::size_t>(native->stride) * native->height;
+        source.linesize[0] = source.linesize[1] = native->stride;
+        if (frame->hw_frames_ctx && sw_frame->format == AV_PIX_FMT_NV12) {
+          if (av_hwframe_transfer_data(frame, &source, 0) == 0) {
+            return 0;
+          }
+        }
+        if (copy_console_nv12(source, *sw_frame)) {
+          return frame->hw_frames_ctx ? av_hwframe_transfer_data(frame, sw_frame.get(), 0) : 0;
+        }
+      }
+      // A shared Canvas can serve an encoder that negotiated a different colorspace or size.
+      converted = native->bgr0();
+      if (!converted) {
+        return -1;
+      }
+      input_data = converted->front().data();
+      pixel_pitch = sizeof(platf::console::bgr0_pixel_t);
+      input_stride = img.width * pixel_pitch;
+    }
+#endif
     const auto input_fmt = (pixel_pitch == 1) ? AV_PIX_FMT_NV12 : AV_PIX_FMT_BGR0;
 
     // The sws context is created with the default BGR0 source format;
@@ -245,11 +310,11 @@ namespace video {
     }
 
     // Setup the input frame using the caller's img_t
-    sws_input_frame->data[0] = img.data;
-    sws_input_frame->linesize[0] = img.row_pitch;
+    sws_input_frame->data[0] = input_data;
+    sws_input_frame->linesize[0] = input_stride;
     if (input_fmt == AV_PIX_FMT_NV12) {
-      sws_input_frame->data[1] = img.data + static_cast<std::size_t>(img.row_pitch) * img.height;
-      sws_input_frame->linesize[1] = img.row_pitch;
+      sws_input_frame->data[1] = input_data + static_cast<std::size_t>(input_stride) * img.height;
+      sws_input_frame->linesize[1] = input_stride;
     } else {
       sws_input_frame->data[1] = nullptr;
       sws_input_frame->linesize[1] = 0;
@@ -478,6 +543,9 @@ namespace video {
       vps = std::move(other.vps);
 
       inject = other.inject;
+#ifdef SUNSHINE_ENABLE_CONSOLE
+      source_label = std::move(other.source_label);
+#endif
 
       return *this;
     }
@@ -492,7 +560,16 @@ namespace video {
       if (!device) {
         return -1;
       }
-      return device->convert(img);
+      const auto status = device->convert(img);
+#ifdef SUNSHINE_ENABLE_CONSOLE
+      if (status == 0 && device->frame && device->frame->format == AV_PIX_FMT_CUDA) {
+        if (const auto label = platf::console::source_hud(img)) {
+          if (!source_label) source_label = std::make_unique<::console::cuda_hud_t>();
+          source_label->render(*device->frame, *label);
+        }
+      }
+#endif
+      return status;
     }
 
     /**
@@ -530,6 +607,9 @@ namespace video {
 
     avcodec_ctx_t avcodec_ctx;  ///< FFmpeg codec context owned by the encode session.
     std::unique_ptr<platf::avcodec_encode_device_t> device;  ///< Platform device used by the FFmpeg hardware encoder.
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    std::unique_ptr<::console::cuda_hud_t> source_label;  ///< Per-encoder overlay, allocated on first use.
+#endif
 
     std::vector<packet_raw_t::replace_t> replacements;  ///< NAL-unit byte ranges that must be replaced before packet send.
 
@@ -640,6 +720,9 @@ namespace video {
   struct sync_session_t {
     sync_session_ctx_t *ctx;  ///< Shared capture/encode synchronization context.
     std::unique_ptr<encode_session_t> session;  ///< Active encoder session used by the capture thread.
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    std::shared_ptr<const nlohmann::json> output_encoder;  ///< Exposes the live Moonlight encoder in the Console WebUI.
+#endif
   };
 
   /**
@@ -2451,6 +2534,9 @@ namespace video {
       }
     }
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    const auto output_encoder = ::console::observe_output_encoder(encoder, config);
+#endif
     while (true) {
       bool requested_idr_frame = false;
 
@@ -2669,6 +2755,9 @@ namespace video {
     }
 
     encode_session.session = std::move(session);
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    encode_session.output_encoder = ::console::observe_output_encoder(encoder, ctx.config);
+#endif
 
     return encode_session;
   }
@@ -3415,6 +3504,12 @@ namespace video {
     }
 
     if (chosen_encoder == nullptr) {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+      if (config::video.console_mode()) {
+        BOOST_LOG(fatal) << "Unable to find an encoder that can process Console Canvas frames."sv;
+        return -1;
+      }
+#endif
       const auto output_name {display_device::map_output_name(config::video.output_name)};
       BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;
       if (!config::video.adapter_name.empty() || !output_name.empty()) {

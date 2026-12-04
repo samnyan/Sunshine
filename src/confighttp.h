@@ -79,6 +79,20 @@ namespace confighttp {
   void getCSRFToken(const resp_https_t &response, const req_https_t &request);
 
   /**
+   * @brief Serve the short-lived CSRF token for initial setup from the Web UI origin.
+   * @param response HTTP response to populate.
+   * @param request HTTP request carrying the browser context.
+   */
+  void getSetupCSRFToken(const resp_https_t &response, const req_https_t &request);
+
+  /**
+   * @brief Initialize or update the Web UI credentials.
+   * @param response HTTP response to populate.
+   * @param request HTTP request carrying the new credentials and CSRF token.
+   */
+  void savePassword(const resp_https_t &response, const req_https_t &request);
+
+  /**
    * @brief List authenticated pairing requests awaiting operator approval.
    *
    * @param response HTTP response object to populate.

@@ -15,6 +15,7 @@
 // standard includes
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -64,6 +65,10 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "vaapi.h"
+
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  #include "console.h"
+#endif
 
 #ifdef __GNUC__
   #define SUNSHINE_GNUC_EXTENSION __extension__
@@ -1237,6 +1242,14 @@ namespace platf {
    * @brief List display names accepted by the selected capture backend.
    */
   std::vector<std::string> display_names(mem_type_e hwdevice_type) {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      if (console::supports_memory_type(hwdevice_type)) {
+        return {console::display_name};
+      }
+      return {};
+    }
+#endif
 #ifdef SUNSHINE_BUILD_CUDA
     // display using NvFBC only supports mem_type_e::cuda
     if (sources[source::NVFBC] && hwdevice_type == mem_type_e::cuda) {
@@ -1274,7 +1287,7 @@ namespace platf {
   /**
    * @brief Report whether encoder backends should be probed again before streaming.
    *
-   * @return Always `true` because Linux GPU changes are not tracked by this backend.
+   * @return True if the render-device path changed since the last check.
    */
   bool needs_encoder_reenumeration() {
     // Only re-probe if the GPU render device changed (hotplug, driver reload).
@@ -1282,6 +1295,11 @@ namespace platf {
     // allocations during HEVC/AV1 codec validation.
     static std::string last_render_device;
     auto current = platf::resolve_render_device();
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode() && access(current.c_str(), R_OK | W_OK) != 0) {
+      current.clear();
+    }
+#endif
     if (current == last_render_device) {
       return false;
     }
@@ -1290,6 +1308,11 @@ namespace platf {
   }
 
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      return console::make_display(hwdevice_type, config);
+    }
+#endif
     // Please ensure that KMS followed by CUDA remains at the top so that we can
     // drop DRM worker privileges once neither backend requires it.
 
@@ -1341,7 +1364,9 @@ namespace platf {
   }
 
   /**
-   * @brief Initialize the Linux high-precision timer file descriptor.
+   * @brief Initialize the selected Linux capture environment.
+   *
+   * @return Platform guard or nullptr when the selected capture environment could not initialize.
    */
   std::unique_ptr<deinit_t> init() {
     // enable low latency mode for AMD
@@ -1353,10 +1378,20 @@ namespace platf {
     // Above is deprecated on Mesa 26.1+ and replaced by (keep both to ensure best compatibility):
     lizardbyte::common::append_env("RADV_EXPERIMENTAL", "video_encode", ",");
 
+    window_system = window_system_e::NONE;
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+  #ifdef SUNSHINE_BUILD_DRM
+      platf::kms::drop_drm_worker_privileges();
+  #endif
+      BOOST_LOG(info) << "Using Console Canvas for video capture"sv;
+      return std::make_unique<deinit_t>();
+    }
+#endif
+
     // These are allowed to fail.
     gbm::init();
 
-    window_system = window_system_e::NONE;
 #ifdef SUNSHINE_BUILD_WAYLAND
     if (std::string v; lizardbyte::common::get_env("WAYLAND_DISPLAY", v)) {
       window_system = window_system_e::WAYLAND;
@@ -1489,10 +1524,50 @@ namespace platf {
 #endif
   }
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  fs::path console::find_render_node(const fs::path &devices, const fs::path &sysfs) {
+    fs::path selected;
+    std::pair<bool, unsigned> best;
+    std::error_code ec;
+    for (fs::directory_iterator it(devices, ec), end; !ec && it != end; it.increment(ec)) {
+      const auto name = it->path().filename().string();
+      constexpr auto prefix = "renderD"sv;
+      if (!name.starts_with(prefix)) {
+        continue;
+      }
+      unsigned index;
+      const auto tail = name.data() + name.size();
+      const auto parsed = std::from_chars(name.data() + prefix.size(), tail, index);
+      std::error_code status_error;
+      if (parsed.ec != std::errc {} || parsed.ptr != tail || !it->is_character_file(status_error)) {
+        continue;
+      }
+      file_t fd {open(it->path().c_str(), O_RDWR | O_CLOEXEC)};
+      if (fd.el < 0) {
+        continue;
+      }
+      std::string vendor;
+      std::ifstream(sysfs / name / "device/vendor") >> vendor;
+      const auto priority = std::pair {vendor != "0x8086", index};
+      if (selected.empty() || priority < best) {
+        best = priority;
+        selected = it->path();
+      }
+    }
+    return selected;
+  }
+#endif
+
   std::string resolve_render_device() {
     if (!config::video.adapter_name.empty()) {
       return config::video.adapter_name;
     }
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      const auto render = console::find_render_node("/dev/dri", "/sys/class/drm");
+      return render.empty() ? "/dev/dri/renderD128" : render.string();
+    }
+#endif
     auto detected = find_render_node_with_display();
     return detected.empty() ? "/dev/dri/renderD128" : detected;
   }

@@ -23,6 +23,7 @@ extern "C" {
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 // lib includes
 #include <boost/endian/buffers.hpp>
@@ -36,6 +37,11 @@ extern "C" {
 #include "platform/virtualhid_input.h"
 #include "thread_pool.h"
 #include "utility.h"
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  #include "console/host_manager.h"
+  #include "console/profiles.h"
+  #include "platform/linux/console.h"
+#endif
 
 // Win32 WHEEL_DELTA constant
 #ifndef WHEEL_DELTA
@@ -147,7 +153,7 @@ namespace input {
    * @param f Little-endian network float bytes.
    * @return Floating-point value decoded for the host CPU.
    */
-  float from_netfloat(netfloat f) {
+  float from_netfloat(const netfloat f) {
     return boost::endian::endian_load<float, sizeof(float), boost::endian::order::little>(f);
   }
 
@@ -158,7 +164,7 @@ namespace input {
    * @param max The maximum value for clamping.
    * @return Decoded floating-point value clamped between min and max.
    */
-  float from_clamped_netfloat(netfloat f, float min, float max) {
+  float from_clamped_netfloat(const netfloat f, float min, float max) {
     return std::clamp(from_netfloat(f), min, max);
   }
 
@@ -177,6 +183,28 @@ namespace input {
     static std::function<void(const testing::keyboard_event_t &)> sink;
     return sink;
   }
+
+  #ifdef SUNSHINE_ENABLE_CONSOLE
+  /**
+   * @brief Access the optional recorder for scheduled input work in tests.
+   *
+   * @return Callback used instead of the worker pool when set.
+   */
+  std::function<void(std::shared_ptr<input_t>)> &input_task_sink() {
+    static std::function<void(std::shared_ptr<input_t>)> sink;
+    return sink;
+  }
+
+  /**
+   * @brief Access the optional recorder for Dashboard actions in tests.
+   *
+   * @return Callback used instead of the Dashboard when set.
+   */
+  std::function<void(platf::console::dashboard_action_e)> &dashboard_action_sink() {
+    static std::function<void(platf::console::dashboard_action_e)> sink;
+    return sink;
+  }
+  #endif
 #endif
   static std::bitset<platf::MAX_GAMEPADS> gamepadMask {};
 
@@ -267,16 +295,21 @@ namespace input {
      *
      * @param touch_port_event Event carrying the active touch port.
      * @param feedback_queue Queue used for controller feedback.
+     * @param dashboard_mode True when input is consumed by the Dashboard.
      */
     input_t(
       safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event,
-      platf::feedback_queue_t feedback_queue
+      platf::feedback_queue_t feedback_queue,
+      bool dashboard_mode = false
     ):
         shortcutFlags {},
         gamepads(MAX_GAMEPADS),
-        client_context {platf::allocate_client_input_context(platf_input)},
+        client_context {dashboard_mode ? nullptr : platf::allocate_client_input_context(platf_input)},
         touch_port_event {std::move(touch_port_event)},
         feedback_queue {std::move(feedback_queue)},
+#ifdef SUNSHINE_ENABLE_CONSOLE
+        dashboard_input {dashboard_mode},
+#endif
         mouse_left_button_timeout {},
         touch_port {{0, 0, 0, 0, 0, 0}, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0},
         accumulated_vscroll_delta {},
@@ -298,6 +331,21 @@ namespace input {
 
     std::list<std::vector<uint8_t>> input_queue;  ///< Validated input packets waiting for processing.
     std::mutex input_queue_lock;  ///< Input queue lock.
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    const bool dashboard_input;  ///< Whether this stream routes controller input to the Dashboard.
+    bool input_task_scheduled {};  ///< Whether one worker owns Dashboard packet dispatch, guarded by input_queue_lock.
+    bool console_input_overflow {};  ///< Whether the worker must release the controller after discarding an overloaded queue.
+    bool dashboard_input_closed {};  ///< Closed under both input locks and checked under either one.
+    std::mutex console_dispatch_lock;  ///< Serializes Console packet dispatch, Overlay timers and stream reset.
+    std::uint32_t dashboard_buttons {};  ///< Last controller button state, guarded by console_dispatch_lock.
+    bool dashboard_stick_latched {};  ///< Whether the left stick must return to center, guarded by console_dispatch_lock.
+    std::uint64_t controller_revision {};  ///< Last observed controller ownership revision.
+    bool controller_waiting_for_release {true};  ///< Wait for a neutral packet after a focus or owner change.
+    bool controller_dashboard_focused {true};  ///< Dashboard focus observed on the last controller packet.
+    std::uint16_t controller_capabilities {};  ///< Capabilities advertised by the primary Moonlight controller.
+    std::uint64_t overlay_press_id {};  ///< Distinguishes separate attempts to hold the Dashboard chord.
+    bool overlay_chord_held {};  ///< Both stick buttons are pressed and a hold may be running.
+#endif
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;  ///< Mouse left button timeout.
 
@@ -2019,11 +2067,506 @@ namespace input {
     }
   }
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  constexpr auto dashboard_chord = platf::LEFT_STICK | platf::RIGHT_STICK;  ///< Open the Dashboard by holding both stick clicks.
+  constexpr auto dashboard_hold_time = 1s;  ///< Hold time required before opening the Dashboard.
+  constexpr std::size_t max_console_input_packets = 256;  ///< Limit pending input before releasing the controller and discarding stale input.
+
+  /** @brief Restrict the single PS5 controller to one Moonlight stream's primary slot. */
+  struct console_controller_owner_t {
+    std::mutex mutex;  ///< Protects routing and ownership across different Moonlight streams.
+    std::weak_ptr<input_t> stream;  ///< Moonlight stream that currently owns the PS5 input.
+    platf::feedback_queue_t feedback;  ///< Mailbox for controller 0 of the owning stream.
+    std::uint64_t generation {};  ///< Native Remote Play session used for the current owner.
+    std::uint64_t revision {};  ///< Forces a release before forwarding after an owner change.
+    bool forwarding {};  ///< Gameplay input and feedback are currently enabled.
+    std::uint16_t motion_capabilities {};  ///< Motion reports enabled for the owning controller.
+    bool adaptive_triggers {};  ///< Whether the owning controller needs an adaptive-trigger reset.
+
+    /** @brief Deliver feedback only to the corresponding live owner. */
+    void receive(std::uint64_t session, const platf::gamepad_feedback_msg_t &message) {
+      const std::scoped_lock lock {mutex};
+      if (forwarding && session == generation && feedback && !stream.expired()) {
+        if (message.type == platf::gamepad_feedback_e::set_adaptive_triggers) {
+          adaptive_triggers = message.data.adaptive_triggers.type_left != 0x05 || message.data.adaptive_triggers.type_right != 0x05;
+        }
+        feedback->raise(message);
+      }
+    }
+  };
+
+  /** @brief Access the primary Console controller and install the native feedback callback once. */
+  console_controller_owner_t &console_controller_owner() {
+    static const auto owner = [] {
+      auto state = std::make_shared<console_controller_owner_t>();
+      ::console::host_adapter().set_controller_feedback([weak = std::weak_ptr {state}](std::uint64_t generation, const auto &message) {
+        if (auto live = weak.lock()) {
+          live->receive(generation, message);
+        }
+      });
+      return state;
+    }();
+    return *owner;
+  }
+
+  /** @brief Run Console input independently of Sunshine's management tasks and network receive thread. */
+  thread_pool_util::ThreadPool &console_input_worker() {
+    // Initialize the owner first so it and the native adapter outlive input dispatch.
+    static auto worker = [] {
+      console_controller_owner();
+      return thread_pool_util::ThreadPool {1};
+    }();
+    return worker;
+  }
+
+  #ifdef SUNSHINE_TESTS
+  /** @brief Access the optional test endpoints for the primary Console controller. */
+  testing::console_controller_hooks_t &console_controller_hooks() {
+    static testing::console_controller_hooks_t hooks;
+    return hooks;
+  }
+  #endif
+
+  /** @brief Determine the generation of the currently connected PS5 input transport. */
+  std::uint64_t console_controller_generation() {
+  #ifdef SUNSHINE_TESTS
+    if (const auto &generation = console_controller_hooks().generation) {
+      return generation();
+    }
+  #endif
+    const auto route = ::console::active_route();
+    const auto session = ::console::host_adapter().session();
+    return route->manual || (route->control_host && route->host_id == session.host_id) ? session.generation : 0;
+  }
+
+  /** @brief Update the active PS5 controller without passing through the platform virtual device. */
+  bool send_console_controller(std::uint64_t generation, const platf::gamepad_state_t &state) {
+  #ifdef SUNSHINE_TESTS
+    if (const auto &send = console_controller_hooks().send) {
+      send(generation, state);
+      return true;
+    }
+  #endif
+    return ::console::host_adapter().set_controller(generation, state);
+  }
+
+  /** @brief Turn sensor reports on only while the owning controller has gameplay focus. */
+  void set_console_motion_reports(console_controller_owner_t &owner, std::uint16_t capabilities) {
+    constexpr std::pair<std::uint16_t, std::uint8_t> sensors[] {{LI_CCAP_ACCEL, LI_MOTION_TYPE_ACCEL}, {LI_CCAP_GYRO, LI_MOTION_TYPE_GYRO}};
+    if (owner.feedback) {
+      for (const auto &[capability, type] : sensors) {
+        if ((owner.motion_capabilities ^ capabilities) & capability) {
+          owner.feedback->raise(platf::gamepad_feedback_msg_t::make_motion_event_state(0, type, capabilities & capability ? 100 : 0));
+        }
+      }
+    }
+    owner.motion_capabilities = capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO);
+  }
+
+  /** @brief Clear gameplay input and vibration while holding the controller owner lock. */
+  void neutralize_console_controller(console_controller_owner_t &owner) {
+    if (owner.forwarding) {
+      owner.forwarding = false;
+  #ifdef SUNSHINE_TESTS
+      if (console_controller_hooks().send) {
+        send_console_controller(owner.generation, {});
+      } else
+  #endif
+      {
+        ::console::host_adapter().reset_controller(owner.generation);
+      }
+      set_console_motion_reports(owner, 0);
+      if (owner.feedback) {
+        owner.feedback->raise(platf::gamepad_feedback_msg_t::make_rumble(0, 0, 0));
+        if (owner.adaptive_triggers) {
+          owner.feedback->raise(platf::gamepad_feedback_msg_t::make_adaptive_triggers(0, 0x04 | 0x08, 0x05, 0x05, {}, {}));
+        }
+      }
+      owner.adaptive_triggers = false;
+    }
+  }
+
+  /** @brief Drop ownership and invalidate queued gestures while holding the owner lock. */
+  void release_console_controller_locked(console_controller_owner_t &owner) {
+    neutralize_console_controller(owner);
+    owner.stream.reset();
+    owner.feedback.reset();
+    owner.generation = 0;
+    ++owner.revision;
+  }
+
+  void release_console_controller() {
+    auto &owner = console_controller_owner();
+    const std::scoped_lock lock {owner.mutex};
+    release_console_controller_locked(owner);
+  }
+
+  /** @brief Release the single Console slot only if the stream being reset owns it. */
+  void release_console_controller(const input_t &input) {
+    auto &owner = console_controller_owner();
+    const std::scoped_lock lock {owner.mutex};
+    if (owner.stream.lock().get() == &input) {
+      release_console_controller_locked(owner);
+    }
+  }
+
+  /** @brief Check whether the Dashboard is handling the primary controller. */
+  bool console_dashboard_has_focus() {
+  #ifdef SUNSHINE_TESTS
+    if (const auto &focused = console_controller_hooks().dashboard_focused) {
+      return focused();
+    }
+  #endif
+    return platf::console::dashboard_has_focus();
+  }
+
+  /** @brief Open the overlay for the stream that continuously held both stick buttons. */
+  void show_console_overlay(std::weak_ptr<input_t> stream, std::uint64_t press_id) {
+    const auto input = stream.lock();
+    if (!input) {
+      return;
+    }
+    const std::scoped_lock input_lock {input->console_dispatch_lock};
+    if (input->dashboard_input_closed || !input->overlay_chord_held || input->overlay_press_id != press_id) {
+      return;
+    }
+    auto &owner = console_controller_owner();
+    const std::scoped_lock owner_lock {owner.mutex};
+    const auto generation = console_controller_generation();
+    if (!generation || owner.generation != generation || owner.stream.lock() != input || owner.revision != input->controller_revision || console_dashboard_has_focus()) {
+      return;
+    }
+    neutralize_console_controller(owner);
+    input->controller_waiting_for_release = true;
+    input->controller_dashboard_focused = true;
+    input->dashboard_buttons = 0;
+    input->dashboard_stick_latched = false;
+  #ifdef SUNSHINE_TESTS
+    if (const auto &open = console_controller_hooks().open_dashboard) {
+      open();
+      return;
+    }
+  #endif
+    platf::console::open_dashboard();
+  }
+
+  /** @brief Schedule the overlay hold independently of later Moonlight packets. */
+  void schedule_console_overlay(const std::shared_ptr<input_t> &input) {
+    const auto press_id = ++input->overlay_press_id;
+    auto open = [weak = std::weak_ptr {input}, press_id] {
+      show_console_overlay(weak, press_id);
+    };
+  #ifdef SUNSHINE_TESTS
+    if (const auto &schedule = console_controller_hooks().schedule) {
+      schedule(std::move(open), dashboard_hold_time);
+      return;
+    }
+  #endif
+    console_input_worker().pushDelayed(std::move(open), dashboard_hold_time);
+  }
+
+  /** @brief Remove button, trigger and stick drift before reopening a game input route. */
+  bool console_pad_released(const platf::gamepad_state_t &state) {
+    return !state.buttonFlags && state.lt <= 4 && state.rt <= 4 &&
+           std::max({std::abs(state.lsX), std::abs(state.lsY), std::abs(state.rsX), std::abs(state.rsY)}) < 4096;
+  }
+
   /**
-   * @brief Called on a thread pool thread to process an input message.
-   * @param input The input context pointer.
+   * @brief Process a bounded batch of queued packets for one stream.
+   *
+   * @param input Retained stream input state.
    */
-  void passthrough_next_message(std::shared_ptr<input_t> input) {
+  void passthrough_queued_messages(std::shared_ptr<input_t> input);
+
+  /**
+   * @brief Queue one packet-processing task for a stream.
+   *
+   * @param input Retained stream input state.
+   */
+  void schedule_input_packet_task(const std::shared_ptr<input_t> &input) {
+  #ifdef SUNSHINE_TESTS
+    if (const auto &sink = input_task_sink(); sink) {
+      sink(input);
+      return;
+    }
+  #endif
+    console_input_worker().push(passthrough_queued_messages, input);
+  }
+
+  /**
+   * @brief Dispatch button presses and left-stick movements from the first controller to the Dashboard.
+   *
+   * @param input Stream input state with its Console dispatch mutex held.
+   * @param packet Validated multi-controller packet.
+   */
+  void dispatch_dashboard_input(input_t &input, const NV_MULTI_CONTROLLER_PACKET &packet) {
+    if (!(util::endian::little(packet.activeGamepadMask) & 1)) {
+      input.dashboard_buttons = 0;
+      input.dashboard_stick_latched = false;
+      return;
+    }
+    if (util::endian::little(packet.controllerNumber) != 0) {
+      return;
+    }
+
+    using platf::console::dashboard_action_e;
+    constexpr std::pair<std::uint32_t, dashboard_action_e> actions[] {
+      {platf::DPAD_UP, dashboard_action_e::up},
+      {platf::DPAD_DOWN, dashboard_action_e::down},
+      {platf::DPAD_LEFT, dashboard_action_e::left},
+      {platf::DPAD_RIGHT, dashboard_action_e::right},
+      {platf::A, dashboard_action_e::confirm},
+      {platf::B, dashboard_action_e::back},
+    };
+    const auto buttons = static_cast<std::uint16_t>(util::endian::little(packet.buttonFlags));
+    auto pressed = buttons & ~input.dashboard_buttons;
+    input.dashboard_buttons = buttons;
+
+    // Fire once per stick deflection, and rearm only after both axes return near center.
+    constexpr int stick_press_threshold = 16384;
+    constexpr int stick_release_threshold = 8192;
+    const int x = util::endian::little(packet.leftStickX);
+    const int y = util::endian::little(packet.leftStickY);
+    const int magnitude = std::max(std::abs(x), std::abs(y));
+    if (input.dashboard_stick_latched) {
+      input.dashboard_stick_latched = magnitude > stick_release_threshold;
+    } else if (magnitude >= stick_press_threshold) {
+      input.dashboard_stick_latched = true;
+      if (std::abs(x) > std::abs(y)) {
+        pressed |= x < 0 ? platf::DPAD_LEFT : platf::DPAD_RIGHT;
+      } else {
+        pressed |= y < 0 ? platf::DPAD_DOWN : platf::DPAD_UP;
+      }
+    }
+
+    for (const auto &[button, action] : actions) {
+      if (pressed & button) {
+  #ifdef SUNSHINE_TESTS
+        if (const auto &sink = dashboard_action_sink(); sink) {
+          sink(action);
+          continue;
+        }
+  #endif
+        platf::console::dashboard_action(action);
+      }
+    }
+  }
+
+  /** @brief Route one normalized Moonlight controller update to the PS5 or the Dashboard. */
+  void dispatch_console_input(const std::shared_ptr<input_t> &input, const NV_MULTI_CONTROLLER_PACKET &packet) {
+    if (!(util::endian::little(packet.activeGamepadMask) & 1)) {
+      input->overlay_chord_held = false;
+      input->controller_waiting_for_release = true;
+      input->controller_capabilities = 0;
+      release_console_controller(*input);
+      dispatch_dashboard_input(*input, packet);
+      return;
+    }
+    if (util::endian::little(packet.controllerNumber) != 0) {
+      return;
+    }
+    platf::gamepad_state_t state {
+      static_cast<std::uint16_t>(util::endian::little(packet.buttonFlags)) | (static_cast<std::uint32_t>(util::endian::little(packet.buttonFlags2)) << 16),
+      packet.leftTrigger,
+      packet.rightTrigger,
+      util::endian::little(packet.leftStickX),
+      util::endian::little(packet.leftStickY),
+      util::endian::little(packet.rightStickX),
+      util::endian::little(packet.rightStickY),
+    };
+    auto &owner = console_controller_owner();
+    std::unique_lock lock {owner.mutex};
+    const auto generation = console_controller_generation();
+    if (!generation) {
+      input->overlay_chord_held = false;
+      input->controller_waiting_for_release = true;
+      if (owner.stream.lock() == input) {
+        release_console_controller_locked(owner);
+      }
+      lock.unlock();
+      dispatch_dashboard_input(*input, packet);
+      return;
+    }
+    if (owner.generation != generation || owner.stream.expired()) {
+      release_console_controller_locked(owner);
+      owner.generation = generation;
+      owner.stream = input;
+      owner.feedback = input->feedback_queue;
+    } else if (owner.stream.lock() != input) {
+      return;
+    }
+
+    const auto dashboard_focused = console_dashboard_has_focus();
+    if (input->controller_revision != owner.revision || input->controller_dashboard_focused != dashboard_focused) {
+      neutralize_console_controller(owner);
+      input->controller_revision = owner.revision;
+      input->controller_dashboard_focused = dashboard_focused;
+      input->controller_waiting_for_release = true;
+      input->overlay_chord_held = false;
+      input->dashboard_buttons = 0;
+      input->dashboard_stick_latched = false;
+    }
+    if (input->controller_waiting_for_release) {
+      if (!console_pad_released(state)) {
+        return;
+      }
+      input->controller_waiting_for_release = false;
+    }
+    if (dashboard_focused) {
+      lock.unlock();
+      dispatch_dashboard_input(*input, packet);
+      return;
+    }
+
+    const bool chord = (state.buttonFlags & dashboard_chord) == dashboard_chord;
+    if (chord && !input->overlay_chord_held) {
+      schedule_console_overlay(input);
+    }
+    input->overlay_chord_held = chord;
+    if (chord) {
+      state.buttonFlags &= ~dashboard_chord;
+    }
+    if (send_console_controller(generation, state)) {
+      owner.forwarding = true;
+      set_console_motion_reports(owner, input->controller_capabilities);
+    } else {
+      neutralize_console_controller(owner);
+    }
+  }
+
+  /** @brief Check the primary controller's ownership, live route and focus with the owner lock held. */
+  bool forwards_console_extensions(const console_controller_owner_t &owner, const std::shared_ptr<input_t> &input) {
+    return owner.forwarding && owner.stream.lock() == input && owner.generation == console_controller_generation() && !console_dashboard_has_focus();
+  }
+
+  /** @brief Remember the sensor capabilities sent by the client's primary gamepad. */
+  void dispatch_console_input(const std::shared_ptr<input_t> &input, const SS_CONTROLLER_ARRIVAL_PACKET &packet) {
+    if (packet.controllerNumber != 0) {
+      return;
+    }
+    input->controller_capabilities = util::endian::little(packet.capabilities);
+    auto &owner = console_controller_owner();
+    const std::scoped_lock lock {owner.mutex};
+    if (forwards_console_extensions(owner, input)) {
+      set_console_motion_reports(owner, input->controller_capabilities);
+    }
+  }
+
+  /** @brief Send primary-pad touch events to the current PS5 without creating a local virtual device. */
+  void dispatch_console_input(const std::shared_ptr<input_t> &input, const SS_CONTROLLER_TOUCH_PACKET &packet) {
+    if (packet.controllerNumber != 0 || packet.touchpadIndex != 0) {
+      return;
+    }
+    auto &owner = console_controller_owner();
+    const std::scoped_lock lock {owner.mutex};
+    if (!(input->controller_capabilities & LI_CCAP_TOUCHPAD) || !forwards_console_extensions(owner, input)) {
+      return;
+    }
+    const platf::gamepad_touch_t touch {{0, 0}, packet.eventType, util::endian::little(packet.pointerId), from_netfloat(packet.x), from_netfloat(packet.y), from_netfloat(packet.pressure)};
+    if ((touch.eventType == LI_TOUCH_EVENT_DOWN || touch.eventType == LI_TOUCH_EVENT_MOVE) && (!std::isfinite(touch.x) || !std::isfinite(touch.y))) {
+      return;
+    }
+  #ifdef SUNSHINE_TESTS
+    if (const auto &send = console_controller_hooks().touch) {
+      send(owner.generation, touch);
+      return;
+    }
+  #endif
+    ::console::host_adapter().set_controller_touch(owner.generation, touch);
+  }
+
+  /** @brief Send motion samples only when the owning controller has enabled the corresponding sensor. */
+  void dispatch_console_input(const std::shared_ptr<input_t> &input, const SS_CONTROLLER_MOTION_PACKET &packet) {
+    if (packet.controllerNumber != 0 || (packet.motionType != LI_MOTION_TYPE_ACCEL && packet.motionType != LI_MOTION_TYPE_GYRO)) {
+      return;
+    }
+    auto &owner = console_controller_owner();
+    const std::scoped_lock lock {owner.mutex};
+    const auto capability = packet.motionType == LI_MOTION_TYPE_ACCEL ? LI_CCAP_ACCEL : LI_CCAP_GYRO;
+    if (!(owner.motion_capabilities & capability) || !forwards_console_extensions(owner, input)) {
+      return;
+    }
+    const platf::gamepad_motion_t motion {{0, 0}, packet.motionType, from_netfloat(packet.x), from_netfloat(packet.y), from_netfloat(packet.z)};
+    if (!std::isfinite(motion.x) || !std::isfinite(motion.y) || !std::isfinite(motion.z)) {
+      return;
+    }
+  #ifdef SUNSHINE_TESTS
+    if (const auto &send = console_controller_hooks().motion) {
+      send(owner.generation, motion);
+      return;
+    }
+  #endif
+    ::console::host_adapter().set_controller_motion(owner.generation, motion);
+  }
+
+  /** @brief Read a validated control packet into an aligned object before dispatch. */
+  template<class Packet>
+  void dispatch_console_packet(const std::shared_ptr<input_t> &input, const std::vector<std::uint8_t> &bytes) {
+    Packet packet;
+    std::memcpy(&packet, bytes.data(), sizeof(packet));
+    dispatch_console_input(input, packet);
+  }
+
+  /** @brief Release Console controls and clear the stream's button and gesture state while dispatch is locked. */
+  void reset_console_input(input_t &input) {
+    input.dashboard_buttons = 0;
+    input.dashboard_stick_latched = false;
+    input.overlay_chord_held = false;
+    input.controller_waiting_for_release = true;
+    release_console_controller(input);
+  }
+
+  /** @brief Dequeue and dispatch one Console packet, preserving button and touch transitions. */
+  bool passthrough_next_console_message(const std::shared_ptr<input_t> &input) {
+    std::vector<std::uint8_t> entry;
+    bool overflow;
+    {
+      const std::scoped_lock lock {input->input_queue_lock};
+      overflow = std::exchange(input->console_input_overflow, false);
+      if (!input->input_queue.empty()) {
+        entry = std::move(input->input_queue.front());
+        input->input_queue.pop_front();
+      } else if (!overflow) {
+        input->input_task_scheduled = false;
+        return false;
+      }
+    }
+
+    const std::scoped_lock lock {input->console_dispatch_lock};
+    if (!input->dashboard_input_closed) {
+      if (overflow) {
+        reset_console_input(*input);
+      }
+      if (!entry.empty()) {
+        NV_INPUT_HEADER header;
+        std::memcpy(&header, entry.data(), sizeof(header));
+        switch (util::endian::little(header.magic)) {
+          case MULTI_CONTROLLER_MAGIC_GEN5:
+            dispatch_console_packet<NV_MULTI_CONTROLLER_PACKET>(input, entry);
+            break;
+          case SS_CONTROLLER_ARRIVAL_MAGIC:
+            dispatch_console_packet<SS_CONTROLLER_ARRIVAL_PACKET>(input, entry);
+            break;
+          case SS_CONTROLLER_TOUCH_MAGIC:
+            dispatch_console_packet<SS_CONTROLLER_TOUCH_PACKET>(input, entry);
+            break;
+          case SS_CONTROLLER_MOTION_MAGIC:
+            dispatch_console_packet<SS_CONTROLLER_MOTION_PACKET>(input, entry);
+            break;
+        }
+      }
+    }
+    return true;
+  }
+#endif
+
+  /**
+   * @brief Process one queued input packet for a stream.
+   *
+   * @param input Retained stream input state.
+   * @return True if a packet was processed, or false when the stream queue is empty.
+   */
+  bool passthrough_next_message(std::shared_ptr<input_t> input) {
     // 'entry' backs the 'payload' pointer, so they must remain in scope together
     std::vector<uint8_t> entry;
     PNV_INPUT_HEADER payload;
@@ -2036,11 +2579,11 @@ namespace input {
 
       // If all entries have already been processed, nothing to do
       if (input->input_queue.empty()) {
-        return;
+        return false;
       }
 
       // Pop off the first entry, which we will send
-      entry = input->input_queue.front();
+      entry = std::move(input->input_queue.front());
       payload = (PNV_INPUT_HEADER) entry.data();
       input->input_queue.pop_front();
 
@@ -2114,7 +2657,29 @@ namespace input {
         passthrough(input, (PSS_CONTROLLER_BATTERY_PACKET) payload);
         break;
     }
+    return true;
   }
+
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  void passthrough_queued_messages(std::shared_ptr<input_t> input) {
+    // Bound each turn so other work can run during sustained input.
+    constexpr std::size_t packets_per_task = 32;
+    for (std::size_t processed = 0; processed < packets_per_task; ++processed) {
+      if (!passthrough_next_console_message(input)) {
+        return;
+      }
+    }
+
+    {
+      std::lock_guard lock {input->input_queue_lock};
+      if (input->input_queue.empty() && !input->console_input_overflow) {
+        input->input_task_scheduled = false;
+        return;
+      }
+    }
+    schedule_input_packet_task(input);
+  }
+#endif
 
   /**
    * @brief Called on the control stream thread to queue an input message.
@@ -2136,8 +2701,36 @@ namespace input {
       return;
     }
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (input->dashboard_input) {
+      const auto magic = util::endian::little(header.magic);
+      if (!config::input.controller || (magic != MULTI_CONTROLLER_MAGIC_GEN5 && magic != SS_CONTROLLER_ARRIVAL_MAGIC && magic != SS_CONTROLLER_TOUCH_MAGIC && magic != SS_CONTROLLER_MOTION_MAGIC)) {
+        return;
+      }
+
+      {
+        std::lock_guard lock {input->input_queue_lock};
+        if (input->dashboard_input_closed) {
+          return;
+        }
+        if (input->input_queue.size() >= max_console_input_packets) {
+          input->input_queue.clear();
+          input->console_input_overflow = true;
+        } else {
+          input->input_queue.push_back(std::move(input_data));
+        }
+        if (input->input_task_scheduled) {
+          return;
+        }
+        input->input_task_scheduled = true;
+      }
+      schedule_input_packet_task(input);
+      return;
+    }
+#endif
+
     {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      std::lock_guard lock {input->input_queue_lock};
       input->input_queue.push_back(std::move(input_data));
     }
     task_pool.push(passthrough_next_message, input);
@@ -2209,6 +2802,20 @@ namespace input {
    * @brief Reset the object to its initial empty state.
    */
   void reset(std::shared_ptr<input_t> &input) {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (input->dashboard_input) {
+      const std::scoped_lock dispatch_lock {input->console_dispatch_lock};
+      {
+        const std::scoped_lock queue_lock {input->input_queue_lock};
+        input->dashboard_input_closed = true;
+        input->input_queue.clear();
+        input->console_input_overflow = false;
+      }
+      reset_console_input(*input);
+      return;
+    }
+#endif
+
     task_pool.cancel(key_press_repeat_id);
     task_pool.cancel(input->mouse_left_button_timeout);
 
@@ -2274,6 +2881,12 @@ namespace input {
    * @brief Initialize the platform input backend.
    */
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init() {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      console_input_worker();
+      return nullptr;
+    }
+#endif
     platf_input = platf::input();
 
     return std::make_unique<deinit_t>();
@@ -2283,6 +2896,11 @@ namespace input {
    * @brief Probe connected gamepads and update input capability state.
    */
   bool probe_gamepads() {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      return false;
+    }
+#endif
     const auto &gamepads = platf::supported_gamepads(std::addressof(platf_input));
     return std::ranges::none_of(gamepads, [](const auto &gamepad) {
       return gamepad.is_enabled && gamepad.name != "auto";
@@ -2307,6 +2925,16 @@ namespace input {
    * @brief Allocate and initialize platform input state for a stream.
    */
   std::shared_ptr<input_t> alloc(safe::mail_t mail, std::string session_id) {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      return std::make_shared<input_t>(
+        mail->event<input::touch_port_t>(mail::touch_port),
+        mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback),
+        true
+      );
+    }
+#endif
+
     std::shared_ptr<input_t> input;
     bool resumed = false;
     {
@@ -2359,6 +2987,29 @@ namespace input {
       }
       return input->gamepads[client_index].id;
     }
+
+  #ifdef SUNSHINE_ENABLE_CONSOLE
+    void set_input_task_sink(std::function<void(std::shared_ptr<input_t>)> sink) {
+      input_task_sink() = std::move(sink);
+    }
+
+    void process_queued_messages(std::shared_ptr<input_t> input) {
+      ::input::passthrough_queued_messages(std::move(input));
+    }
+
+    void set_dashboard_action_sink(std::function<void(platf::console::dashboard_action_e)> sink) {
+      dashboard_action_sink() = std::move(sink);
+    }
+
+    void set_console_controller_hooks(console_controller_hooks_t hooks) {
+      ::input::release_console_controller();
+      console_controller_hooks() = std::move(hooks);
+    }
+
+    void deliver_console_feedback(std::uint64_t generation, const platf::gamepad_feedback_msg_t &message) {
+      console_controller_owner().receive(generation, message);
+    }
+  #endif
 
     void set_keyboard_sink(std::function<void(const keyboard_event_t &)> sink) {
       keyboard_sink() = std::move(sink);

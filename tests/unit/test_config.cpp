@@ -124,3 +124,16 @@ TEST_F(ConfigPersistenceTest, SelectsAllDriversOnlyForLicensedUsersWithoutAPrefe
   EXPECT_FALSE(config::select_all_gamepad_drivers_if_licensed(true));
   EXPECT_EQ(file_handler::read_file(config_file().string().c_str()), "gamepad_driver = all\n");
 }
+
+TEST(ConsoleCaptureTest, RequiresAnExplicitCaptureBackend) {
+  config::video_t video {};
+  EXPECT_FALSE(video.console_mode());
+  video.capture = "x11";
+  EXPECT_FALSE(video.console_mode());
+  video.capture = "console";
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  EXPECT_TRUE(video.console_mode());
+#else
+  EXPECT_FALSE(video.console_mode());
+#endif
+}

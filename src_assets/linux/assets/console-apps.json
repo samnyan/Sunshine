@@ -1,0 +1,10 @@
+{
+  "env": {},
+  "apps": [
+    {
+      "name": "Console",
+      "image-path": "desktop.png",
+      "exclude-global-prep-cmd": true
+    }
+  ]
+}

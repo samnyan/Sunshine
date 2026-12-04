@@ -1306,7 +1306,7 @@ namespace platf {
   /**
    * @brief Resolves the render device path to use for hardware encoding.
    * @details If `config::video.adapter_name` is set, returns that.
-   *          Otherwise, auto-detects the GPU with a connected display via `find_render_node_with_display()`.
+   *          Linux Console uses accessible DRM render nodes, preferring Intel. Desktop Linux checks connected displays.
    *          Falls back to `/dev/dri/renderD128` if detection fails.
    * @return Resolved render device path (may be empty on non-Linux platforms).
    */

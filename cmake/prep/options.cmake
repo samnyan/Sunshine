@@ -59,6 +59,13 @@ elseif(UNIX)  # Linux
     option(SUNSHINE_CONFIGURE_FLATPAK_MAN
             "Configure manifest file required for Flatpak build. Recommended to use with SUNSHINE_CONFIGURE_ONLY" OFF)
 
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        option(SUNSHINE_ENABLE_CONSOLE "Build the headless Console capture backend." OFF)
+        if(SUNSHINE_ENABLE_CONSOLE)
+            add_compile_definitions(SUNSHINE_ENABLE_CONSOLE=1)
+        endif()
+    endif()
+
     # Linux capture methods
     option(SUNSHINE_ENABLE_CUDA
             "Enable cuda specific code." ON)

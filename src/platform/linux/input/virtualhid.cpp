@@ -13,12 +13,18 @@
 #endif
 
 // local includes
+#include "src/config.h"
 #include "src/platform/virtualhid_input.h"
 
 using namespace std::literals;
 
 namespace platf {
   platform_caps::caps_t get_capabilities() {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      return config::input.controller ? platform_caps::controller_touch : 0;
+    }
+#endif
     platform_caps::caps_t caps = 0;
     const auto runtime = virtualhid::create_runtime();
     if (!runtime) {

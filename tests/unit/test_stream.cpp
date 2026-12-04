@@ -18,6 +18,7 @@
 
 // local includes
 #include <src/network.h>
+#include <src/rtsp.h>
 
 namespace stream {
   std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2);
@@ -84,4 +85,14 @@ TEST(ControlPacketTests, AcceptsTypeAndPayload) {
   ASSERT_TRUE(message);
   EXPECT_EQ(message->first, 0x0206);
   EXPECT_EQ(message->second, "abc");
+}
+
+TEST(ConsoleSessionTest, ReservesConsoleDuringRtspHandshake) {
+  ASSERT_TRUE(rtsp_stream::console_session_available());
+  auto pending = std::make_shared<rtsp_stream::launch_session_t>();
+  pending->id = 42;
+  rtsp_stream::launch_session_raise(pending);
+  EXPECT_FALSE(rtsp_stream::console_session_available());
+  rtsp_stream::launch_session_clear(pending->id);
+  EXPECT_TRUE(rtsp_stream::console_session_available());
 }

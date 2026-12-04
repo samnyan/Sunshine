@@ -266,6 +266,8 @@ protected:
       // Call the actual confighttp::getCSRFToken function
       confighttp::getCSRFToken(response, request);
     };
+    server->resource["^/setup-csrf-token-test$"]["GET"] = confighttp::getSetupCSRFToken;
+    server->resource["^/password-test$"]["POST"] = confighttp::savePassword;
 
     // Add a route to test CSRF validation (successful)
     server->resource["^/csrf-validate-test$"]["POST"] = [](
@@ -917,6 +919,7 @@ TEST_F(ConfigHttpTest, CSRFValidationWithValidTokenInHeader) {
   // Now make a POST request with the token
   SimpleWeb::CaseInsensitiveMultimap headers;
   headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  headers.emplace("Origin", "https://sunshine-nas.invalid:47990");
   headers.emplace("X-CSRF-Token", csrf_token);
 
   const auto response = client->request("POST", "/csrf-validate-test", "", headers);
@@ -930,43 +933,90 @@ TEST_F(ConfigHttpTest, CSRFValidationWithValidTokenInHeader) {
 TEST_F(ConfigHttpTest, CSRFValidationWithMissingToken) {
   SimpleWeb::CaseInsensitiveMultimap headers;
   headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
-  // Don't set Origin or Referer - this simulates a request that doesn't match allowed origins
-  // The server will require CSRF token
+  headers.emplace("Origin", "https://sunshine-nas.invalid:47990");
 
   const auto response = client->request("POST", "/csrf-validate-test", "", headers);
-
-  // The test might pass as same-origin if Simple-Web-Server adds headers automatically
-  // In that case, we need to explicitly block same-origin by using a custom validation route
-  // For now, if it passes, that's OK - it means same-origin is working
-  // This test is more about the API than the actual enforcement
-  if (response->status_code == "200 OK") {
-    // Same-origin was detected automatically - test passes
-    SUCCEED();
-  } else {
-    // CSRF token was required
-    ASSERT_EQ(response->status_code, "400 Bad Request");
-    const std::string body = response->content.string();
-    ASSERT_TRUE(body.find("Missing CSRF token") != std::string::npos);
-  }
+  ASSERT_EQ(response->status_code, "400 Bad Request");
+  EXPECT_EQ(nlohmann::json::parse(response->content.string()).at("error"), "Missing CSRF token");
 }
 
 // Test: CSRF token validation with invalid token (cross-origin request)
 TEST_F(ConfigHttpTest, CSRFValidationWithInvalidToken) {
   SimpleWeb::CaseInsensitiveMultimap headers;
   headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
-  // Don't set Origin or Referer - force CSRF validation
+  headers.emplace("Origin", "https://sunshine-nas.invalid:47990");
   headers.emplace("X-CSRF-Token", "invalid_token_12345678901234567890");
 
   const auto response = client->request("POST", "/csrf-validate-test", "", headers);
+  ASSERT_EQ(response->status_code, "400 Bad Request");
+  EXPECT_EQ(nlohmann::json::parse(response->content.string()).at("error"), "Invalid CSRF token");
+}
 
-  // Similar to above - if same-origin is detected, test passes
-  if (response->status_code == "200 OK") {
-    SUCCEED();
-  } else {
-    ASSERT_EQ(response->status_code, "400 Bad Request");
-    const std::string body = response->content.string();
-    ASSERT_TRUE(body.find("Invalid CSRF token") != std::string::npos);
-  }
+/** @brief Independent authenticated GETs keep the first tab's token valid. */
+TEST_F(ConfigHttpTest, CSRFTokenReadsDoNotInvalidateAnotherTab) {
+  SimpleWeb::CaseInsensitiveMultimap headers {{"Authorization", create_auth_header("testuser", "testpass")}};
+  const auto first = client->request("GET", "/csrf-token-test", "", headers);
+  const auto second = client->request("GET", "/csrf-token-test", "", headers);
+  ASSERT_EQ(first->status_code, "200 OK");
+  ASSERT_EQ(second->status_code, "200 OK");
+  ASSERT_NE(first->header.find("Cache-Control"), first->header.end());
+  EXPECT_EQ(first->header.find("Cache-Control")->second, "no-store");
+  const auto token = nlohmann::json::parse(first->content.string()).at("csrf_token").get<std::string>();
+  EXPECT_EQ(nlohmann::json::parse(second->content.string()).at("csrf_token"), token);
+  headers.emplace("Origin", "https://sunshine-nas.invalid:47990");
+  headers.emplace("X-CSRF-Token", token);
+  EXPECT_EQ(client->request("POST", "/csrf-validate-test", "", headers)->status_code, "200 OK");
+}
+
+/** @brief Only the unconfigured same-origin page can receive and use a setup token. */
+TEST_F(ConfigHttpTest, SetupCSRFRequiresTheWelcomeOriginAndEndsAfterSavingCredentials) {
+  constexpr auto endpoint = "/setup-csrf-token-test";
+  const auto origin = std::format("https://localhost:{}", port);
+  SimpleWeb::CaseInsensitiveMultimap headers {{"Sec-Fetch-Site", "same-origin"}, {"Referer", origin + "/welcome"}};
+  EXPECT_EQ(client->request("GET", endpoint, "", headers)->status_code, "404 Not Found");
+  config::sunshine.username.clear();
+  const auto previous_credentials = std::exchange(config::sunshine.credentials_file, (test_web_dir / "test-credentials.json").string());
+  const auto restore_file = util::fail_guard([&] {
+    config::sunshine.credentials_file = previous_credentials;
+  });
+
+  EXPECT_EQ(client->request("GET", endpoint)->status_code, "403 Forbidden");
+  auto unrelated_origin = headers;
+  unrelated_origin.emplace("Origin", "https://another-site.invalid");
+  EXPECT_EQ(client->request("GET", endpoint, "", unrelated_origin)->status_code, "403 Forbidden");
+  auto cross_site = headers;
+  cross_site.erase("Sec-Fetch-Site");
+  cross_site.emplace("Sec-Fetch-Site", "cross-site");
+  EXPECT_EQ(client->request("GET", endpoint, "", cross_site)->status_code, "403 Forbidden");
+
+  const auto bootstrap = client->request("GET", endpoint, "", headers);
+  ASSERT_EQ(bootstrap->status_code, "200 OK");
+  ASSERT_NE(bootstrap->header.find("Cache-Control"), bootstrap->header.end());
+  EXPECT_EQ(bootstrap->header.find("Cache-Control")->second, "no-store");
+  ASSERT_NE(bootstrap->header.find("Cross-Origin-Resource-Policy"), bootstrap->header.end());
+  EXPECT_EQ(bootstrap->header.find("Cross-Origin-Resource-Policy")->second, "same-origin");
+  const auto token = nlohmann::json::parse(bootstrap->content.string()).at("csrf_token").get<std::string>();
+  EXPECT_EQ(nlohmann::json::parse(client->request("GET", endpoint, "", headers)->content.string()).at("csrf_token"), token);
+
+  constexpr auto body = R"({"newUsername":"setup-admin","newPassword":"testpass","confirmNewPassword":"testpass"})";
+  headers.emplace("Content-Type", "application/json");
+  headers.emplace("Origin", origin);
+  EXPECT_EQ(client->request("POST", "/password-test", body, headers)->status_code, "400 Bad Request");
+  headers.emplace("X-CSRF-Token", "invalid");
+  EXPECT_EQ(client->request("POST", "/password-test", body, headers)->status_code, "400 Bad Request");
+  headers.erase("X-CSRF-Token");
+  headers.emplace("X-CSRF-Token", token);
+  auto unrelated_post = headers;
+  unrelated_post.erase("Origin");
+  unrelated_post.emplace("Origin", "https://another-site.invalid");
+  EXPECT_EQ(client->request("POST", "/password-test", body, unrelated_post)->status_code, "400 Bad Request");
+  EXPECT_TRUE(config::sunshine.username.empty());
+
+  const auto accepted = client->request("POST", "/password-test", body, headers);
+  ASSERT_EQ(accepted->status_code, "200 OK");
+  EXPECT_EQ(nlohmann::json::parse(accepted->content.string()).at("status"), true);
+  EXPECT_EQ(client->request("GET", endpoint, "", headers)->status_code, "404 Not Found");
+  EXPECT_EQ(client->request("POST", "/password-test", body, headers)->status_code, "401 Unauthorized");
 }
 
 // Test: CSRF same-origin exemption with Origin header

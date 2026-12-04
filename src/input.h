@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -17,8 +18,19 @@
 #include "platform/common.h"
 #include "thread_safe.h"
 
+#if defined(SUNSHINE_TESTS) && defined(SUNSHINE_ENABLE_CONSOLE)
+namespace platf::console {
+  enum class dashboard_action_e;
+}
+#endif
+
 namespace input {
   struct input_t;
+
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  /** @brief Neutralize and release the current Console controller before changing its route. */
+  void release_console_controller();
+#endif
 
   /**
    * @brief Write a debug log representation of the input packet.
@@ -61,9 +73,9 @@ namespace input {
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init();
 
   /**
-   * @brief Probe whether the platform can create virtual gamepads.
+   * @brief Check whether controller input is unavailable in the active mode.
    *
-   * @return True when at least one configured gamepad backend is available.
+   * @return True when no eligible gamepad backend is available.
    */
   bool probe_gamepads();
 
@@ -111,6 +123,49 @@ namespace input {
      * @return Assigned global gamepad slot, or -1 when unallocated.
      */
     int gamepad_id(const std::shared_ptr<input_t> &input, std::uint8_t client_index);
+
+  #ifdef SUNSHINE_ENABLE_CONSOLE
+    /**
+     * @brief Redirect input task scheduling to a test callback.
+     *
+     * @param sink Callback receiving the stream whose packet task was queued, or empty to restore the worker pool.
+     */
+    void set_input_task_sink(std::function<void(std::shared_ptr<input_t>)> sink);
+
+    /**
+     * @brief Process one batch of queued input packets on the calling thread in a test.
+     *
+     * @param input Retained stream input state.
+     */
+    void process_queued_messages(std::shared_ptr<input_t> input);
+
+    /**
+     * @brief Redirect Dashboard button actions to a test recorder.
+     *
+     * @param sink Recorder invoked on each action, or empty to restore the Dashboard.
+     */
+    void set_dashboard_action_sink(std::function<void(platf::console::dashboard_action_e)> sink);
+
+    /** @brief Replace the external endpoints of the Console controller route for tests. */
+    struct console_controller_hooks_t {
+      std::function<std::uint64_t()> generation;  ///< Current connected host session or zero.
+      std::function<void(std::uint64_t, const platf::gamepad_state_t &)> send;  ///< Receiver for remote controller state.
+      std::function<bool()> dashboard_focused;  ///< Whether Dashboard has input focus.
+      std::function<void()> open_dashboard;  ///< Receiver for a successful overlay gesture.
+      std::function<void(std::function<void()>, std::chrono::milliseconds)> schedule;  ///< Receiver for the overlay timer.
+      std::function<void(std::uint64_t, const platf::gamepad_touch_t &)> touch;  ///< Receiver for remote touchpad events.
+      std::function<void(std::uint64_t, const platf::gamepad_motion_t &)> motion;  ///< Receiver for remote motion samples.
+    };
+
+    /**
+     * @brief Replace or restore the endpoints used by the Console controller path.
+     * @param hooks Test endpoints or an empty collection to restore production behavior.
+     */
+    void set_console_controller_hooks(console_controller_hooks_t hooks);
+
+    /** @brief Deliver a synthetic native session feedback message through the production owner check. */
+    void deliver_console_feedback(std::uint64_t generation, const platf::gamepad_feedback_msg_t &message);
+  #endif
 
     /**
      * @brief Keyboard event Sunshine emitted toward the platform backend.

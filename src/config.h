@@ -133,6 +133,12 @@ namespace config {
       int rc_mode;  ///< Vulkan encoder rate-control mode: driver, CQP, CBR, or VBR.
     } vk;  ///< Vulkan encoder options.
 
+    /**
+     * @brief Check whether the selected capture backend is the Linux headless Console.
+     * @return True when this build includes Console and the user selected it.
+     */
+    bool console_mode() const;
+
     std::string capture;  ///< Capture backend name selected by configuration.
     std::string encoder;  ///< Encoder backend name selected by configuration.
     std::string adapter_name;  ///< Display adapter name selected in configuration.

@@ -757,7 +757,17 @@ namespace rtsp_stream {
     return server.session_count();
   }
 
+  bool console_session_available() {
+    // The control connection clears the pending launch after the stream is registered.
+    return !server.launch_event.peek() && session_count() == 0;
+  }
+
   void terminate_sessions() {
+    if (config::video.console_mode()) {
+      if (const auto pending = server.launch_event.view(0s)) {
+        server.session_clear(pending->id);
+      }
+    }
     server.clear(true);
     input::terminate_gamepads();
   }
@@ -1073,6 +1083,14 @@ namespace rtsp_stream {
    */
   void cmd_announce(rtsp_server_t *server, tcp::socket &sock, launch_session_t &session, msg_t &&req) {
     OPTION_ITEM option {};
+
+    if (config::video.console_mode()) {
+      const auto pending = server->launch_event.view(0s);
+      if (!pending || pending->id != session.id || server->session_count() != 0) {
+        respond(sock, session, &option, 503, "Session unavailable", req->sequenceNumber, {});
+        return;
+      }
+    }
 
     // I know these string literals will not be modified
     option.option = const_cast<char *>("CSeq");

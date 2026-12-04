@@ -14,6 +14,11 @@
 #include "src/platform/common.h"
 #include "src/utility.h"
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  #include "console.h"
+  #include "src/config.h"
+#endif
+
 using namespace std::literals;
 
 namespace avahi {
@@ -556,7 +561,8 @@ namespace platf::publish {
     }
   };
 
-  [[nodiscard]] std::unique_ptr<::platf::deinit_t> start() {
+  /** @brief Publish through the Linux host's Avahi D-Bus service. */
+  static std::unique_ptr<::platf::deinit_t> start_system_service() {
     if (avahi::init_client()) {
       return nullptr;
     }
@@ -594,5 +600,20 @@ namespace platf::publish {
       client.reset();
       group = nullptr;
     }});
+  }
+
+  [[nodiscard]] std::unique_ptr<::platf::deinit_t> start() {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      std::error_code ec;
+      if (std::getenv("DBUS_SYSTEM_BUS_ADDRESS") || std::filesystem::exists("/run/dbus/system_bus_socket", ec)) {
+        if (auto system_service = start_system_service()) {
+          return system_service;
+        }
+      }
+      return console::publish_mdns();
+    }
+#endif
+    return start_system_service();
   }
 }  // namespace platf::publish

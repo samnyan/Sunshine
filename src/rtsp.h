@@ -66,6 +66,12 @@ namespace rtsp_stream {
   int session_count();
 
   /**
+   * @brief Check whether the Console can accept a new launch or resume.
+   * @return True when no RTSP handshake or active stream owns the Console.
+   */
+  bool console_session_available();
+
+  /**
    * @brief Terminates all running streaming sessions.
    */
   void terminate_sessions();

@@ -32,6 +32,11 @@
 #include "system_tray.h"
 #include "utility.h"
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  #include "console/profiles.h"
+  #include <nlohmann/json.hpp>
+#endif
+
 #ifdef _WIN32
   // from_utf8() string conversion function
   #include "platform/windows/utf_utils.h"
@@ -166,6 +171,30 @@ namespace proc {
     _app = *iter;
     _app_prep_begin = std::begin(_app.prep_cmds);
     _app_prep_it = _app_prep_begin;
+
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode() && !_app.console_profile.empty()) {
+      try {
+        console::profile_command({{"action", "activate"}, {"id", _app.console_profile}});
+      } catch (const std::exception &e) {
+        BOOST_LOG(warning) << "Could not activate Console shortcut: " << e.what();
+        _app_id = -1;
+        return 400;
+      }
+      placebo = true;
+      _app_launch_time = std::chrono::steady_clock::now();
+      return 0;
+    }
+    if (config::video.console_mode()) {
+      try {
+        console::profile_command({{"action", "dashboard"}});
+      } catch (const std::exception &e) {
+        BOOST_LOG(warning) << "Could not open the Console dashboard: " << e.what();
+        _app_id = -1;
+        return 400;
+      }
+    }
+#endif
 
     // Add Stream-specific environment variables
     _env["SUNSHINE_APP_ID"] = std::to_string(_app_id);
@@ -778,6 +807,7 @@ namespace proc {
         ids.insert(ctx.id);
 
         ctx.name = std::move(name);
+        ctx.console_profile = app_node.get<std::string>("console-profile", "");
         ctx.prep_cmds = std::move(prep_cmds);
         ctx.detached = std::move(detached);
 

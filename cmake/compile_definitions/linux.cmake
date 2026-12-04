@@ -286,7 +286,37 @@ elseif(${SUNSHINE_ENABLE_KWIN} AND NOT WAYLAND_FOUND)
     message(FATAL_ERROR "SUNSHINE_ENABLE_KWIN requires SUNSHINE_ENABLE_WAYLAND — KWin capture disabled")
 endif()
 
-if(NOT ${CUDA_FOUND}
+if(LINUX AND SUNSHINE_ENABLE_CONSOLE)
+    list(APPEND PLATFORM_TARGET_FILES
+            "${CMAKE_SOURCE_DIR}/src/console/remote_media.h"
+            "${CMAKE_SOURCE_DIR}/src/console/cuda_hud.cpp"
+            "${CMAKE_SOURCE_DIR}/src/console/remote_media.cpp"
+            "${CMAKE_SOURCE_DIR}/src/console/remote_media_session.cpp"
+            "${CMAKE_SOURCE_DIR}/src/console/chiaki_host.h"
+            "${CMAKE_SOURCE_DIR}/src/console/chiaki_host.cpp"
+            "${CMAKE_SOURCE_DIR}/src/console/host_store.h"
+            "${CMAKE_SOURCE_DIR}/src/console/host_store.cpp"
+            "${CMAKE_SOURCE_DIR}/src/console/settings.cpp"
+            "${CMAKE_SOURCE_DIR}/src/console/host_manager.h"
+            "${CMAKE_SOURCE_DIR}/src/console/host_manager.cpp"
+            "${CMAKE_SOURCE_DIR}/src/console/psn_account.cpp"
+            "${CMAKE_SOURCE_DIR}/src/console/psn_registration.cpp"
+            "${CMAKE_SOURCE_DIR}/src/console/profiles.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console.h"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console_alsa.h"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console_alsa.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console_mdns.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console_media.h"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console_media.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console_v4l2_modes.h"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console_v4l2_modes.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console_v4l2.h"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/console_v4l2.cpp")
+endif()
+
+if(NOT (LINUX AND SUNSHINE_ENABLE_CONSOLE)
+        AND NOT ${CUDA_FOUND}
         AND NOT ${LIBDRM_FOUND}
         AND NOT ${LIBVA_FOUND}
         AND NOT ${KWIN_FOUND}

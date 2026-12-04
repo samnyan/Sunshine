@@ -62,6 +62,14 @@ const std::string APPS_JSON_PATH = platf::appdata().string() + "/apps.json";  //
 
 namespace config {
 
+  bool video_t::console_mode() const {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    return capture == "console"sv;
+#else
+    return false;
+#endif
+  }
+
   namespace nv {
 
     std::string ffmpeg_preset_from_quality(const int quality_preset) {
@@ -1778,11 +1786,15 @@ namespace config {
     int_between_f(vars, "wan_encryption_mode", stream.wan_encryption_mode, {0, 2});
     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
 
+    if (video.console_mode()) {
+      stream.file_apps = (platf::appdata() / "console-apps.json").string();
+    }
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__
     // TODO: Android can possibly support this
     if (!fs::exists(stream.file_apps.c_str())) {
-      fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", stream.file_apps);
+      const auto default_apps = video.console_mode() ? "console-apps.json" : "apps.json";
+      fs::copy_file(fs::path(SUNSHINE_ASSETS_DIR) / default_apps, stream.file_apps);
       fs::permissions(
         stream.file_apps,
         fs::perms::owner_read | fs::perms::owner_write,
@@ -1852,6 +1864,9 @@ namespace config {
 
     bool_f(vars, "notify_pre_releases", sunshine.notify_pre_releases);
     bool_f(vars, "system_tray", sunshine.system_tray);
+    if (video.console_mode()) {
+      sunshine.system_tray = false;
+    }
 
     int port = sunshine.port;
     int_between_f(vars, "port"s, port, {1024 + nvhttp::PORT_HTTPS, 65535 - rtsp_stream::RTSP_SETUP_PORT});

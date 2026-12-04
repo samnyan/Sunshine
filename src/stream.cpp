@@ -37,6 +37,11 @@ extern "C" {
 #include "thread_safe.h"
 #include "utility.h"
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  #include "console/host_manager.h"
+  #include "console/profiles.h"
+#endif
+
 constexpr int IDX_START_A = 0;  ///< Control-stream message index for the first stream-start packet.
 constexpr int IDX_START_B = 1;  ///< Control-stream message index for the second stream-start packet.
 constexpr int IDX_INVALIDATE_REF_FRAMES = 2;  ///< Control-stream message index for invalidate ref frames.
@@ -2238,6 +2243,12 @@ namespace stream {
 
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+        if (config::video.console_mode()) {
+          console::set_route_refresh({});
+          console::host_downstream(false);
+        }
+#endif
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
@@ -2295,6 +2306,13 @@ namespace stream {
 
       // If this is the first session, invoke the platform callbacks
       if (++running_sessions == 1) {
+#ifdef SUNSHINE_ENABLE_CONSOLE
+        if (config::video.console_mode()) {
+          console::set_route_refresh([idr = session.video.idr_events] { idr->raise(true); });
+          console::host_downstream(true);
+          console::resume_profile();
+        }
+#endif
         platf::streaming_will_start();
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
         system_tray::update_tray_playing(proc::proc.get_last_run_app_name());

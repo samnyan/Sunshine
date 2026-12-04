@@ -41,6 +41,10 @@
 #include "nvhttp.h"
 #include "process.h"
 #include "system_tray.h"
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  #include "console/profiles.h"
+  #include "platform/linux/console_media.h"
+#endif
 #include "upnp.h"
 #include "video.h"
 
@@ -294,9 +298,12 @@ int main(int argc, char *argv[]) {
   // Adding guard here first as it also performs recovery after crash,
   // otherwise people could theoretically end up without display output.
   // It also should be destroyed before forced shutdown to expedite the cleanup.
-  auto display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
-  if (!display_device_deinit_guard) {
-    BOOST_LOG(error) << "Display device session failed to initialize"sv;
+  std::unique_ptr<platf::deinit_t> display_device_deinit_guard;
+  if (!config::video.console_mode()) {
+    display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
+    if (!display_device_deinit_guard) {
+      BOOST_LOG(error) << "Display device session failed to initialize"sv;
+    }
   }
 
 #ifdef _WIN32
@@ -441,6 +448,11 @@ int main(int argc, char *argv[]) {
   // If any of the following fail, we log an error and continue event though sunshine will not function correctly.
   // This allows access to the UI to fix configuration problems or view the logs.
 
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  if (config::video.console_mode()) {
+    platf::console::load_media_selection(platf::appdata() / "console-media.json");
+  }
+#endif
   auto platf_deinit_guard = platf::init();
   if (!platf_deinit_guard) {
     BOOST_LOG(error) << "Platform failed to initialize"sv;
@@ -453,6 +465,12 @@ int main(int argc, char *argv[]) {
 
   reed_solomon_init();
   auto input_deinit_guard = input::init();
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  if (config::video.console_mode()) {
+    console::start_profiles(platf::appdata() / "console-profiles.json");
+  }
+  const auto profiles_guard = util::fail_guard([]() { console::stop_profiles(); });
+#endif
 
   if (config::input.controller && input::probe_gamepads()) {
     BOOST_LOG(warning) << "No gamepad input is available"sv;

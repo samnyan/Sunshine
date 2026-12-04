@@ -3,6 +3,7 @@
  * @brief Definitions for audio capture and encoding.
  */
 // standard includes
+#include <chrono>
 #include <thread>
 
 // lib includes
@@ -16,6 +17,12 @@
 #include "platform/common.h"
 #include "thread_safe.h"
 #include "utility.h"
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  #include "console/profiles.h"
+  #include "console/remote_media.h"
+  #include "platform/linux/console_alsa.h"
+  #include "platform/linux/console_media.h"
+#endif
 
 namespace audio {
   using namespace std::literals;
@@ -117,6 +124,7 @@ namespace audio {
     platf::set_thread_name("audio::encode");
     platf::adjust_thread_priority(platf::thread_priority_e::high);
 
+    int opus_error = OPUS_OK;
     opus_t opus {opus_multistream_encoder_create(
       stream.sampleRate,
       stream.channelCount,
@@ -124,8 +132,13 @@ namespace audio {
       stream.coupledStreams,
       stream.mapping,
       OPUS_APPLICATION_RESTRICTED_LOWDELAY,
-      nullptr
+      &opus_error
     )};
+    if (!opus) {
+      BOOST_LOG(error) << "Couldn't initialize Opus: "sv << opus_strerror(opus_error);
+      samples->stop();
+      return;
+    }
 
     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_BITRATE(stream.bitrate));
     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_VBR(0));
@@ -141,6 +154,7 @@ namespace audio {
       int bytes = opus_multistream_encode_float(opus.get(), sample->data(), frame_size, std::begin(packet), (opus_int32) packet.size());
       if (bytes < 0) {
         BOOST_LOG(error) << "Couldn't encode audio: "sv << opus_strerror(bytes);
+        samples->stop();
         packets->stop();
 
         return;
@@ -150,6 +164,76 @@ namespace audio {
       packets->raise(channel_data, std::move(packet));
     }
   }
+
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  /**
+   * @brief Feed the selected ALSA input or timed silence to the normal Opus encoder.
+   *
+   * @param shutdown_event Stream event that wakes the audio producer at shutdown.
+   * @param config Negotiated audio configuration.
+   * @param stream Effective Opus layout and sample rate.
+   * @param channel_data Stream metadata forwarded to the audio sender.
+   */
+  void capture_console_audio(const safe::mail_raw_t::event_t<bool> &shutdown_event, const config_t &config, const opus_stream_config_t &stream, void *channel_data) {
+    const std::chrono::milliseconds period {config.packetDuration};
+    if (period != 5ms && period != 10ms && period != 20ms && period != 40ms && period != 60ms) {
+      BOOST_LOG(error) << "Unsupported Console audio packet duration: "sv << config.packetDuration;
+      shutdown_event->view();
+      return;
+    }
+
+    const auto frames_per_packet = config.packetDuration * stream.sampleRate / 1000;
+    const auto samples_per_packet = frames_per_packet * stream.channelCount;
+    auto samples = std::make_shared<sample_queue_t::element_type>(2);
+    std::jthread encoder {encodeThread, samples, config, channel_data};
+    auto route = ::console::active_route();
+    auto selection = ::console::route_media(route);
+    using platf::console::alsa_capture_t;
+    alsa_capture_t source {route->remote_audio ? std::string {} : selection->audio, static_cast<unsigned int>(stream.sampleRate), period, route->audio_rate, route->generation};
+    std::vector<float> stereo(frames_per_packet * alsa_capture_t::channels);
+    auto next_packet = std::chrono::steady_clock::now();
+    while (!shutdown_event->view(0ms) && shutdown_event->running()) {
+      auto next_route = ::console::active_route();
+      auto current = ::console::route_media(next_route);
+      if (route->generation != next_route->generation || selection->audio_revision != current->audio_revision) {
+        source = alsa_capture_t {next_route->remote_audio ? std::string {} : current->audio, static_cast<unsigned int>(stream.sampleRate), period, next_route->audio_rate, next_route->generation};
+        route = std::move(next_route);
+        selection = std::move(current);
+      }
+
+      std::vector<float> packet(samples_per_packet);
+      const auto captured_frames = route->remote_audio ?
+                                     ::console::read_remote_audio(route->host_id, route->generation, stereo) :
+                                     source.read(stereo);
+      // Both sources feed the negotiated front speakers. Other surround channels remain silent.
+      for (std::size_t frame = 0; frame < captured_frames; ++frame) {
+        for (int channel = 0; channel < stream.channelCount; ++channel) {
+          const auto speaker = stream.mapping[channel];
+          if (speaker == platf::speaker::FRONT_LEFT || speaker == platf::speaker::FRONT_RIGHT) {
+            packet[frame * stream.channelCount + channel] = stereo[frame * alsa_capture_t::channels + speaker];
+          }
+        }
+      }
+
+      if (!samples->raise(std::move(packet))) {
+        break;
+      }
+
+      next_packet += period;
+      const auto now = std::chrono::steady_clock::now();
+      if (next_packet <= now) {
+        // Resume at the normal cadence after a stall instead of sending a burst.
+        next_packet = now + period;
+      }
+      if (shutdown_event->view(next_packet - now)) {
+        break;
+      }
+    }
+    samples->stop();
+    encoder.join();
+    shutdown_event->view();
+  }
+#endif
 
   /**
    * @brief Run the capture loop for this backend.
@@ -164,6 +248,13 @@ namespace audio {
     if (config.flags[config_t::CUSTOM_SURROUND_PARAMS]) {
       apply_surround_params(stream, config.customStreamParams);
     }
+
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      capture_console_audio(shutdown_event, config, stream, channel_data);
+      return;
+    }
+#endif
 
     auto ref = get_audio_ctx_ref();
     if (!ref) {
@@ -316,6 +407,13 @@ namespace audio {
 
     // The default sink has not been replaced yet.
     ctx.restore_sink = false;
+
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      fg.disable();
+      return 0;
+    }
+#endif
 
     if (!(ctx.control = platf::audio_control())) {
       return 0;

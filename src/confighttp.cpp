@@ -24,6 +24,7 @@
 #include <boost/filesystem.hpp>
 #include <lizardbyte/common/env.h>
 #include <nlohmann/json.hpp>
+#include <openssl/crypto.h>
 #include <Simple-Web-Server/crypto.hpp>
 #include <Simple-Web-Server/server_https.hpp>
 
@@ -48,6 +49,14 @@
 #include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  #include "console/host_manager.h"
+  #include "console/profiles.h"
+  #include "console/psn_account.h"
+  #include "platform/linux/console_alsa.h"
+  #include "platform/linux/console_media.h"
+  #include "platform/linux/console_v4l2.h"
+#endif
 #include "process.h"
 #include "rtsp.h"
 #include "system_tray.h"
@@ -195,8 +204,11 @@ namespace confighttp {
     std::chrono::steady_clock::time_point expiration;  ///< Monotonic deadline after which the token is rejected.
   };
 
-  std::map<std::string, csrf_token_t, std::less<>> csrf_tokens;  ///< CSRF tokens by client identifier. NOSONAR(cpp:S5421) - intentionally mutable global
+  using csrf_token_map_t = std::map<std::string, csrf_token_t, std::less<>>;  ///< CSRF tokens indexed by their scope.
+  csrf_token_map_t csrf_tokens;  ///< Authenticated CSRF tokens by client identifier. NOSONAR(cpp:S5421) - intentionally mutable global
+  csrf_token_map_t setup_csrf_tokens;  ///< First-run tokens by network peer and exact browser origin.
   std::mutex csrf_tokens_mutex;  ///< Mutex protecting CSRF token storage. NOSONAR(cpp:S5421) - intentionally mutable global
+  std::mutex password_mutex;  ///< Serializes first-run token issuance with credential writes.
 
   // CSRF token configuration
   /**
@@ -207,6 +219,8 @@ namespace confighttp {
    * @brief Amount of time a generated CSRF token remains valid.
    */
   constexpr auto CSRF_TOKEN_LIFETIME = std::chrono::hours(1);  // Tokens valid for 1 hour
+  constexpr auto SETUP_CSRF_TOKEN_LIFETIME = std::chrono::minutes(5);  ///< First-run token lifetime.
+  constexpr auto MAX_SETUP_CSRF_ORIGINS = 128;  ///< Bound unauthenticated token storage.
 
   constexpr std::string_view libvirtualhid_minimum_version = LIBVIRTUALHID_MINIMUM_VERSION;  ///< Minimum supported libvirtualhid driver version.
   constexpr auto VIGEMBUS_MINIMUM_VERSION = "1.17.0.0"sv;  ///< Minimum supported ViGEmBus fallback driver version.  // NOSONAR(cpp:S1313): not an IP address
@@ -518,13 +532,14 @@ namespace confighttp {
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
 
     for (auto &[name, val] : request->header) {
-      BOOST_LOG(debug) << name << " -- " << (name == "Authorization" ? "CREDENTIALS REDACTED" : val);
+      const auto sensitive = boost::iequals(name, "Authorization") || boost::iequals(name, "Cookie") || boost::iequals(name, "X-CSRF-Token");
+      BOOST_LOG(debug) << name << " -- " << (sensitive ? "REDACTED" : val);
     }
 
     BOOST_LOG(debug) << " [--] "sv;
 
     for (auto &[name, val] : request->parse_query_string()) {
-      BOOST_LOG(debug) << name << " -- " << val;
+      BOOST_LOG(debug) << name << " -- " << (boost::iequals(name, "csrf_token") ? "REDACTED" : val);
     }
 
     BOOST_LOG(debug) << " [--] "sv;
@@ -587,17 +602,30 @@ namespace confighttp {
   }
 
   /**
+   * @brief Apply the configured Web UI network access policy.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   * @return True if the request's network peer is permitted.
+   */
+  bool authorize_web_ui_address(const resp_https_t &response, const req_https_t &request) {
+    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+
+    if (const auto ip_type = net::from_address(address); ip_type > http::origin_web_ui_allowed) {
+      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * @brief Authenticate the user.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
    * @return True if the user is authenticated, false otherwise.
    */
   bool authenticate(const resp_https_t &response, const req_https_t &request) {
-    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
-
-    if (const auto ip_type = net::from_address(address); ip_type > http::origin_web_ui_allowed) {
-      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
-      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+    if (!authorize_web_ui_address(response, request)) {
       return false;
     }
 
@@ -728,29 +756,63 @@ namespace confighttp {
   }
 
   /**
-   * @brief Generate a new CSRF token for a client.
-   * @param client_id A unique identifier for the client (e.g., session ID or username).
-   * @return The generated CSRF token.
+   * @brief Reuse a valid CSRF token until its original expiry, then generate a replacement.
+   * @param tokens Token store for the operation's scope.
+   * @param key Key within the store.
+   * @param lifetime Validity of a newly issued token.
+   * @param capacity Maximum entries, or zero for the authenticated store.
+   * @return Existing or new token, or an empty string if the store is full.
+   */
+  std::string issue_csrf_token(csrf_token_map_t &tokens, const std::string &key, std::chrono::steady_clock::duration lifetime, std::size_t capacity = 0) {
+    std::scoped_lock lock(csrf_tokens_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(tokens, [&now](const auto &entry) {
+      return entry.second.expiration <= now;
+    });
+    if (const auto existing = tokens.find(key); existing != tokens.end()) {
+      return existing->second.token;
+    }
+    if (capacity && tokens.size() >= capacity) {
+      return {};
+    }
+    const auto token = crypto::rand_alphabet(CSRF_TOKEN_SIZE);
+    tokens.emplace(key, csrf_token_t {token, now + lifetime});
+    return token;
+  }
+
+  /**
+   * @brief Get the current authenticated CSRF token without invalidating other tabs.
+   * @param client_id A unique identifier for the authenticated client.
+   * @return The token shared by the current authenticated scope.
    */
   std::string generate_csrf_token(const std::string &client_id) {
-    // Generate a cryptographically secure random token
-    std::string token = crypto::rand_alphabet(CSRF_TOKEN_SIZE);
+    return issue_csrf_token(csrf_tokens, client_id, CSRF_TOKEN_LIFETIME);
+  }
 
-    std::scoped_lock lock(csrf_tokens_mutex);
-
-    // Clean up expired tokens first
-    const auto now = std::chrono::steady_clock::now();
-    std::erase_if(csrf_tokens, [&now](const auto &entry) {
-      return entry.second.expiration < now;
-    });
-
-    // Store the token with expiration
-    csrf_tokens[client_id] = csrf_token_t {
-      token,
-      now + CSRF_TOKEN_LIFETIME
-    };
-
-    return token;
+  /**
+   * @brief Identify a demonstrably same-origin first-run browser request.
+   * @param request Request carrying the origin of the browser's HTTPS page.
+   * @return Key scoped to exact HTTPS authority and remote address, or an empty string.
+   */
+  std::string setup_csrf_scope(const req_https_t &request) {
+    const auto &headers = request->header;
+    const auto host = headers.find("Host");
+    if (host == headers.end() || headers.count("Host") != 1 || host->second.empty() ||
+        host->second.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._:[]") != std::string::npos) {
+      return {};
+    }
+    const auto origin = headers.find("Origin");
+    const auto referer = headers.find("Referer");
+    const auto site = headers.find("Sec-Fetch-Site");
+    const auto authority = "https://" + boost::to_lower_copy(host->second);
+    if ((site != headers.end() && site->second != "same-origin") ||
+        (origin != headers.end() && !boost::iequals(origin->second, authority)) ||
+        (referer != headers.end() && !boost::istarts_with(referer->second, authority + '/')) ||
+        (origin == headers.end() && referer == headers.end() && site == headers.end()) ||
+        headers.count("Origin") > 1 || headers.count("Referer") > 1 || headers.count("Sec-Fetch-Site") > 1) {
+      return {};
+    }
+    return net::addr_to_normalized_string(request->remote_endpoint().address()) + '\n' + authority;
   }
 
   /**
@@ -759,28 +821,29 @@ namespace confighttp {
    * @param request The HTTP request object.
    * @param client_id A unique identifier for the client.
    * @param provided_token The token string to validate.
+   * @param tokens Token store for the operation's scope.
    * @return True if the token is valid, false otherwise.
    */
-  bool validate_stored_csrf_token(const resp_https_t &response, const req_https_t &request, const std::string_view client_id, const std::string_view provided_token) {
+  bool validate_stored_csrf_token(const resp_https_t &response, const req_https_t &request, const std::string_view client_id, const std::string_view provided_token, csrf_token_map_t &tokens = csrf_tokens) {
     std::scoped_lock lock(csrf_tokens_mutex);
-    const auto token_it = csrf_tokens.find(client_id);
+    const auto token_it = tokens.find(client_id);
 
-    if (token_it == csrf_tokens.end()) {
+    if (token_it == tokens.end()) {
       auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
       BOOST_LOG(error) << "Web UI: ["sv << address << "] -- CSRF token validation failed: no token found for client"sv;
       bad_request(response, request, "Invalid CSRF token");
       return false;
     }
 
-    if (const auto now = std::chrono::steady_clock::now(); token_it->second.expiration < now) {
-      csrf_tokens.erase(token_it);
+    if (const auto now = std::chrono::steady_clock::now(); token_it->second.expiration <= now) {
+      tokens.erase(token_it);
       auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
       BOOST_LOG(error) << "Web UI: ["sv << address << "] -- CSRF token validation failed: token expired"sv;
       bad_request(response, request, "CSRF token expired");
       return false;
     }
 
-    if (token_it->second.token != provided_token) {
+    if (token_it->second.token.size() != provided_token.size() || CRYPTO_memcmp(token_it->second.token.data(), provided_token.data(), provided_token.size()) != 0) {
       auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
       BOOST_LOG(error) << "Web UI: ["sv << address << "] -- CSRF token validation failed: token mismatch"sv;
       bad_request(response, request, "Invalid CSRF token");
@@ -994,6 +1057,23 @@ namespace confighttp {
   }
 
   /**
+   * @brief Serve a CSRF token as non-cacheable same-origin JSON.
+   * @param response The HTTP response object.
+   * @param token Token to echo in the request header.
+   */
+  void send_csrf_token(const resp_https_t &response, const std::string &token) {
+    const nlohmann::json body {{"csrf_token", token}};
+    response->write(body.dump(), {
+                                   {"Content-Type", "application/json"},
+                                   {"Cache-Control", "no-store"},
+                                   {"Cross-Origin-Resource-Policy", "same-origin"},
+                                   {"X-Content-Type-Options", "nosniff"},
+                                   {"X-Frame-Options", "DENY"},
+                                   {"Content-Security-Policy", "frame-ancestors 'none';"},
+                                 });
+  }
+
+  /**
    * @brief Get a CSRF token for the authenticated user.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -1001,18 +1081,38 @@ namespace confighttp {
    * @api_examples{/api/csrf-token| GET| null}
    */
   void getCSRFToken(const resp_https_t &response, const req_https_t &request) {
+    const std::lock_guard lock {password_mutex};
     if (!authenticate(response, request)) {
       return;
     }
+    send_csrf_token(response, generate_csrf_token(get_client_id(request)));
+  }
 
-    print_req(request);
-
-    std::string client_id = get_client_id(request);
-    std::string token = generate_csrf_token(client_id);
-
-    nlohmann::json output_tree;
-    output_tree["csrf_token"] = token;
-    send_response(response, output_tree);
+  /**
+   * @brief Issue a short-lived password-setup token to the unconfigured Web UI's same origin.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   */
+  void getSetupCSRFToken(const resp_https_t &response, const req_https_t &request) {
+    const std::lock_guard lock {password_mutex};
+    if (!authorize_web_ui_address(response, request)) {
+      return;
+    }
+    if (!config::sunshine.username.empty()) {
+      not_found(response, request);
+      return;
+    }
+    const auto scope = setup_csrf_scope(request);
+    if (scope.empty()) {
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+    const auto token = issue_csrf_token(setup_csrf_tokens, scope, SETUP_CSRF_TOKEN_LIFETIME, MAX_SETUP_CSRF_ORIGINS);
+    if (token.empty()) {
+      response->write(SimpleWeb::StatusCode::server_error_service_unavailable);
+      return;
+    }
+    send_csrf_token(response, token);
   }
 
   /**
@@ -1128,6 +1228,17 @@ namespace confighttp {
       // TODO: Input Validation
       nlohmann::json output_tree;
       nlohmann::json input_tree = nlohmann::json::parse(ss);
+#ifdef SUNSHINE_ENABLE_CONSOLE
+      std::unique_lock catalog_lock(console::catalog_edits(), std::defer_lock);
+      if (config::video.console_mode()) {
+        catalog_lock.lock();
+        const auto id = input_tree.value("console-profile", std::string {});
+        const auto menu = console::profile_menu();
+        if (!id.empty() && std::ranges::none_of(menu->rows, [&](const auto &row) { return row.id == id; })) {
+          throw std::invalid_argument("Choose an existing Console profile");
+        }
+      }
+#endif
       std::string file = file_handler::read_file(config::stream.file_apps.c_str());
       BOOST_LOG(info) << file;
       nlohmann::json file_tree = nlohmann::json::parse(file);
@@ -1224,6 +1335,13 @@ namespace confighttp {
       nlohmann::json output_tree;
       nlohmann::json new_apps = nlohmann::json::array();
       const int index = std::stoi(request->path_match[1]);
+
+#ifdef SUNSHINE_ENABLE_CONSOLE
+      std::unique_lock catalog_lock(console::catalog_edits(), std::defer_lock);
+      if (config::video.console_mode()) {
+        catalog_lock.lock();
+      }
+#endif
 
       if (!check_app_index(response, request, index)) {
         return;
@@ -1430,9 +1548,274 @@ namespace confighttp {
     for (auto &[name, value] : vars) {
       output_tree[name] = std::move(value);
     }
+    output_tree["consoleMode"] = config::video.console_mode();
 
     send_response(response, output_tree);
   }
+
+#ifdef SUNSHINE_ENABLE_CONSOLE
+  /** @brief Dispatch authenticated Console host requests without logging credentials or echoing malformed input. */
+  void manageConsoleHosts(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    try {
+      const bool profiles = request->path == "/api/console/profiles";
+      if (request->method == "GET") {
+        if (profiles) {
+          send_response(response, console::profile_status());
+          return;
+        }
+        const auto args = request->parse_query_string();
+        std::uint64_t operation = 0;
+        if (const auto it = args.find("operation"); it != args.end()) {
+          const auto &text = it->second;
+          const auto end = text.data() + text.size();
+          const auto parsed = std::from_chars(text.data(), end, operation);
+          if (parsed.ec != std::errc {} || parsed.ptr != end || !operation) {
+            throw std::invalid_argument("Invalid operation ID");
+          }
+        }
+        send_response(response, console::host_status(operation));
+        return;
+      }
+      if (!check_content_type(response, request, "application/json") || !validate_csrf_token(response, request, get_client_id(request))) {
+        return;
+      }
+      if (request->content.size() > 512 * 1024) {
+        throw std::invalid_argument("Console settings request exceeds 512 KiB");
+      }
+      const bool large_request = request->content.size() > 8192;
+      const auto command = nlohmann::json::parse(request->content);
+      if (large_request && (profiles || command.value("action", std::string {}) != "import_registrations")) {
+        throw std::invalid_argument("Host request exceeds 8 KiB");
+      }
+      if (!profiles && command.value("action", std::string {}) == "export_registrations") {
+        response->write(console::host_command(command).dump(), {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}, {"X-Content-Type-Options", "nosniff"}});
+        return;
+      }
+      send_response(response, profiles ? console::profile_command(command) : console::host_command(command));
+    } catch (const nlohmann::json::exception &) {
+      bad_request(response, request, "Invalid host fields or settings");
+    } catch (const std::invalid_argument &e) {
+      bad_request(response, request, e.what());
+    } catch (const std::out_of_range &) {
+      bad_request(response, request, "Unknown host");
+    } catch (const std::exception &) {
+      response->write(SimpleWeb::StatusCode::server_error_internal_server_error, "Unable to access Console host settings");
+    }
+  }
+
+  /**
+   * @brief Handle one-time PSN account lookup requests from the registration form.
+   * @param response HTTPS response.
+   * @param request Authenticated, CSRF-protected HTTPS request.
+   */
+  void consolePsnAccount(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request) || !check_content_type(response, request, "application/json")) {
+      return;
+    }
+    const auto client = get_client_id(request);
+    if (!validate_csrf_token(response, request, client)) {
+      return;
+    }
+    const auto reply = [&](const nlohmann::json &body) {
+      response->write(body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), SimpleWeb::CaseInsensitiveMultimap {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}});
+    };
+    try {
+      if (request->content.size() > 8192) {
+        bad_request(response, request, "Invalid PlayStation sign-in request");
+        return;
+      }
+      auto body = nlohmann::json::parse(request->content);
+      const auto action = body.at("action").get<std::string>();
+      static console::psn_account::login_service_t service;
+      if (action == "register") {
+        const auto &device = body.at("device");
+        const auto host = body.at("host_id").get<std::string>();
+        const auto ticket = body.at("ticket").get<std::string>();
+        if (!device.is_number_unsigned() || device.get<std::uint64_t>() >= 10 || host.empty() || host.size() > 128 || ticket.size() != 64) {
+          bad_request(response, request, "Invalid PlayStation device selection");
+          return;
+        }
+        auto registration = service.consume(client, host, ticket, device.get<std::size_t>());
+        if (!registration) {
+          reply({{"status", "expired"}});
+          return;
+        }
+        const auto operation = console::register_psn_host(host, std::move(registration));
+        if (!operation) {
+          reply({{"status", "failed"}});
+        } else {
+          reply({{"status", "queued"}, {"operation", operation}});
+        }
+        return;
+      }
+      if (action == "begin") {
+        const auto host = body.at("host_id").get<std::string>();
+        if (host.empty() || host.size() > 128) {
+          bad_request(response, request, "Select a saved Console host");
+          return;
+        }
+        const auto login = service.begin(client, host);
+        if (login.state.empty()) {
+          reply({{"status", "busy"}});
+        } else {
+          reply({{"status", "ready"}, {"state", login.state}, {"url", login.url}});
+        }
+        return;
+      }
+      const auto state = body.at("state").get<std::string>();
+      console::psn_account::result_t result;
+      if (action == "exchange") {
+        auto &callback = body.at("callback").get_ref<std::string &>();
+        const scoped_sensitive_string_clear_t clear {callback};
+        result = service.exchange(client, state, callback);
+      } else if (action == "poll") {
+        result = service.poll(client, state);
+      } else {
+        bad_request(response, request, "Invalid PlayStation sign-in request");
+        return;
+      }
+      constexpr std::array statuses {"pending", "complete", "invalid_callback", "expired", "busy", "denied", "failed"};
+      const auto status = statuses.at(static_cast<std::size_t>(result.status));
+      if (result.status == console::psn_account::status_e::complete) {
+        reply({
+          {"status", status},
+          {"account_id", std::move(result.account_id)},
+          {"ticket", std::move(result.ticket)},
+          {"devices", result.devices ? nlohmann::json(*result.devices) : nlohmann::json(nullptr)},
+        });
+      } else {
+        reply({{"status", status}});
+      }
+    } catch (const nlohmann::json::exception &) {
+      bad_request(response, request, "Invalid PlayStation sign-in request");
+    } catch (const std::exception &) {
+      reply({{"status", "failed"}});
+    }
+  }
+
+  /**
+   * @brief List Console capture inputs and their independent selections.
+   * @param response HTTPS response.
+   * @param request Authenticated WebUI request.
+   */
+  void getConsoleMedia(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const auto selection = platf::console::media_selection();
+    send_response(response, {
+                              {"video", selection->video},
+                              {"audio", selection->audio},
+                              {"mode", platf::console::video_mode_json(selection->mode)},
+                              {"videos", platf::console::list_video_inputs()},
+                              {"audios", platf::console::list_audio_inputs()},
+                            });
+  }
+
+  /**
+   * @brief Enumerate capture modes for a node without changing the active hardware route.
+   * @param response HTTPS response.
+   * @param request Authenticated request containing the node and optional input, format and size.
+   */
+  void getConsoleVideoModes(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    try {
+      const auto args = request->parse_query_string();
+      const auto path = args.find("path");
+      if (path == args.end() || path->second.empty() || !platf::console::valid_video_path(path->second)) {
+        throw std::invalid_argument("Expected a capture device path under /dev");
+      }
+      nlohmann::json fields = nlohmann::json::object();
+      for (const auto key : {"input", "width", "height"}) {
+        if (const auto arg = args.find(key); arg != args.end()) {
+          int value;
+          const auto &text = arg->second;
+          const auto end = text.data() + text.size();
+          const auto parsed = std::from_chars(text.data(), end, value);
+          if (parsed.ec != std::errc {} || parsed.ptr != end) {
+            throw std::invalid_argument("Expected a capture mode integer");
+          }
+          fields[key] = value;
+        }
+      }
+      if (const auto arg = args.find("format"); arg != args.end()) {
+        fields["format"] = arg->second;
+      }
+      const auto mode = platf::console::parse_video_mode(fields);
+      send_response(response, platf::console::video_modes(path->second, mode.input, mode.format, mode.width, mode.height));
+    } catch (const std::exception &error) {
+      bad_request(response, request, error.what());
+    }
+  }
+
+  /**
+   * @brief Return the mode and signal status reported by the active capture session.
+   * @param response HTTPS response.
+   * @param request Authenticated WebUI request.
+   */
+  void getConsoleVideoStatus(const resp_https_t &response, const req_https_t &request) {
+    if (authenticate(response, request)) {
+      send_response(response, platf::console::video_status());
+    }
+  }
+
+  /**
+   * @brief Apply a video or audio input change to current and future Console streams.
+   * @param response HTTPS response.
+   * @param request JSON object containing the changed device names.
+   */
+  void saveConsoleMedia(const resp_https_t &response, const req_https_t &request) {
+    if (!check_content_type(response, request, "application/json") || !authenticate(response, request) || !validate_csrf_token(response, request, get_client_id(request))) {
+      return;
+    }
+    if (request->content.size() > 8192) {
+      bad_request(response, request, "Media selection exceeds 8 KiB");
+      return;
+    }
+    try {
+      const auto body = nlohmann::json::parse(request->content);
+      std::optional<std::string> video, audio;
+      std::optional<platf::console::video_mode_t> mode, expected_mode;
+      std::optional<std::string> expected_video;
+      if (body.contains("video")) {
+        video = body.at("video").get<std::string>();
+      }
+      if (body.contains("audio")) {
+        audio = body.at("audio").get<std::string>();
+      }
+      if (body.contains("mode")) {
+        mode = platf::console::parse_video_mode(body.at("mode"));
+      }
+      if (body.contains("expected_video")) {
+        expected_video = body.at("expected_video").get<std::string>();
+      }
+      if (body.contains("expected_mode")) {
+        expected_mode = platf::console::parse_video_mode(body.at("expected_mode"));
+      }
+      if (!video && !audio && !mode) {
+        bad_request(response, request, "Select a video or audio input");
+        return;
+      }
+      const auto selection = platf::console::save_media_selection(platf::appdata() / "console-media.json", video, audio, mode, expected_video, expected_mode);
+      send_response(response, {
+                                {"status", true},
+                                {"video", selection->video},
+                                {"audio", selection->audio},
+                                {"mode", platf::console::video_mode_json(selection->mode)},
+                              });
+    } catch (const std::system_error &e) {
+      BOOST_LOG(error) << "Unable to save Console inputs: " << e.what();
+      response->write(SimpleWeb::StatusCode::server_error_internal_server_error, "Unable to save Console inputs");
+    } catch (const std::exception &e) {
+      bad_request(response, request, e.what());
+    }
+  }
+#endif
 
   /**
    * @brief Get the locale setting. This endpoint does not require authentication.
@@ -1678,12 +2061,29 @@ namespace confighttp {
     if (!check_content_type(response, request, "application/json")) {
       return;
     }
-    if (!config::sunshine.username.empty() && !authenticate(response, request)) {
-      return;
-    }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
+    const std::lock_guard lock {password_mutex};
+    const bool setup = config::sunshine.username.empty();
+    if (setup) {
+      if (!authorize_web_ui_address(response, request)) {
+        return;
+      }
+      const auto &headers = request->header;
+      const auto token = headers.find("X-CSRF-Token");
+      if (token != headers.end() || headers.contains("Origin") || headers.contains("Referer") || headers.contains("Sec-Fetch-Site")) {
+        if (token == headers.end()) {
+          bad_request(response, request, "Missing CSRF token");
+          return;
+        }
+        const auto scope = setup_csrf_scope(request);
+        if (scope.empty() || headers.count("X-CSRF-Token") != 1) {
+          bad_request(response, request, "Invalid CSRF token");
+          return;
+        }
+        if (!validate_stored_csrf_token(response, request, scope, token->second, setup_csrf_tokens)) {
+          return;
+        }
+      }
+    } else if (!authenticate(response, request) || !validate_csrf_token(response, request, get_client_id(request))) {
       return;
     }
 
@@ -1715,6 +2115,9 @@ namespace confighttp {
           } else {
             http::save_user_creds(config::sunshine.credentials_file, newUsername, newPassword);
             http::reload_user_creds(config::sunshine.credentials_file);
+            const std::lock_guard csrf_lock {csrf_tokens_mutex};
+            setup_csrf_tokens.clear();
+            csrf_tokens.clear();
             output_tree["status"] = true;
           }
         } else {
@@ -2365,10 +2768,25 @@ namespace confighttp {
     server.resource["^/api/clients/update$"]["POST"] = updateClient;
     server.resource["^/api/config$"]["GET"] = getConfig;
     server.resource["^/api/config$"]["POST"] = saveConfig;
+#ifdef SUNSHINE_ENABLE_CONSOLE
+    if (config::video.console_mode()) {
+      server.resource["^/console/?$"]["GET"] = page_handler("console.html");
+      server.resource["^/api/console/hosts$"]["GET"] = manageConsoleHosts;
+      server.resource["^/api/console/hosts$"]["POST"] = manageConsoleHosts;
+      server.resource["^/api/console/psn-account$"]["POST"] = consolePsnAccount;
+      server.resource["^/api/console/profiles$"]["GET"] = manageConsoleHosts;
+      server.resource["^/api/console/profiles$"]["POST"] = manageConsoleHosts;
+      server.resource["^/api/console/media$"]["GET"] = getConsoleMedia;
+      server.resource["^/api/console/media/modes$"]["GET"] = getConsoleVideoModes;
+      server.resource["^/api/console/media/status$"]["GET"] = getConsoleVideoStatus;
+      server.resource["^/api/console/media$"]["POST"] = saveConsoleMedia;
+    }
+#endif
     server.resource["^/api/configLocale$"]["GET"] = getLocale;
     server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;
     server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
     server.resource["^/api/csrf-token$"]["GET"] = getCSRFToken;
+    server.resource["^/api/setup-csrf-token$"]["GET"] = getSetupCSRFToken;
     server.resource["^/api/password$"]["POST"] = savePassword;
     server.resource["^/api/pin$"]["DELETE"] = cancelPairing;
     server.resource["^/api/pin$"]["GET"] = getPendingPairings;

@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <atomic>
 #include <thread>
 
 // local includes
@@ -28,7 +29,7 @@ namespace thread_pool_util {
     std::condition_variable _cv;
     std::mutex _lock;
 
-    bool _continue;
+    std::atomic_bool _continue;  ///< Run flag shared by the owner and worker threads.
 
   public:
     ThreadPool():
