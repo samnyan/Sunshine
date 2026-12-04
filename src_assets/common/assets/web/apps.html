@@ -130,6 +130,17 @@
               <input type="text" class="form-control" id="appName" aria-describedby="appNameHelp" v-model="editForm.name" />
               <div id="appNameHelp" class="form-text">{{ $t('apps.app_name_desc') }}</div>
             </div>
+            <div v-if="consoleMode" class="mb-3">
+              <label for="appProfile" class="form-label">{{ $t('apps.console_profile') }}</label>
+              <select id="appProfile" v-model="editForm['console-profile']" class="form-select" @focus="loadProfiles">
+                <option value="">{{ $t('console_profiles.no_shortcut') }}</option>
+                <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.name }}</option>
+              </select>
+              <a class="btn btn-link px-0" :href="'./console#' + (editForm['console-profile'] ? 'profile-' + encodeURIComponent(editForm['console-profile']) : 'profiles')" target="_blank" rel="noopener">
+                {{ $t('apps.manage_console_profiles') }}
+              </a>
+            </div>
+            <template v-if="!consoleMode || !editForm['console-profile']">
             <!-- output -->
             <div class="mb-3">
               <label for="appOutput" class="form-label">{{ $t('apps.output_name') }}</label>
@@ -303,6 +314,7 @@
                      v-model="editForm['exit-timeout']" min="0" placeholder="5" />
               <div id="exitTimeoutHelp" class="form-text">{{ $t('apps.exit_timeout_desc') }}</div>
             </div>
+            </template>
             <div class="mb-3">
               <label for="appImagePath" class="form-label">{{ $t('apps.image') }}</label>
               <div class="input-group">
@@ -319,7 +331,7 @@
               </div>
               <div id="appImagePathHelp" class="form-text">{{ $t('apps.image_desc') }}</div>
             </div>
-            <div class="env-hint alert alert-info">
+            <div v-if="!consoleMode || !editForm['console-profile']" class="env-hint alert alert-info">
               <div class="form-text">
                 <h4>{{ $t('apps.env_vars_about') }}</h4>
                 {{ $t('apps.env_vars_desc') }}
@@ -394,6 +406,7 @@
               <x :size="18" class="icon"></x>
               {{ $t('_common.cancel') }}
             </button>
+            <span v-if="saveError" class="text-danger" role="alert">{{ saveError }}</span>
             <button class="btn btn-primary" @click="save">
               <save :size="18" class="icon"></save>
               {{ $t('_common.save') }}
@@ -624,6 +637,9 @@
     data() {
       return {
         apps: [],
+        consoleMode: false,
+        saveError: '',
+        profiles: [],
         editForm: null,
         detachedCmd: "",
         coverSearching: false,
@@ -721,6 +737,8 @@
         .then(r => r.json())
         .then(r => {
           this.platform = r.platform;
+          this.consoleMode = r.consoleMode === true;
+          if (this.consoleMode) this.loadProfiles();
           this.version = new SunshineVersion(null, r.version);
         });
 
@@ -730,6 +748,15 @@
         .catch((e) => console.error(e));
     },
     methods: {
+      async loadProfiles() {
+        try {
+          const profiles = await apiFetch('./api/console/profiles');
+          if (!profiles.ok) throw new Error(this.$t('console_profiles.load_failed'));
+          this.profiles = (await profiles.json()).profiles;
+        } catch (error) {
+          this.saveError = error.message;
+        }
+      },
       newApp() {
         this.editForm = {
           name: "",
@@ -787,12 +814,19 @@
             this.apps = r.apps;
           });
       },
-      confirmDelete() {
+      async appHeaders() {
+        const headers = { 'Content-Type': 'application/json' };
+        if (this.consoleMode) {
+          const response = await apiFetch('./api/csrf-token');
+          if (!response.ok) throw new Error(response.statusText);
+          headers['X-CSRF-Token'] = (await response.json()).csrf_token;
+        }
+        return headers;
+      },
+      async confirmDelete() {
         apiFetch("./api/apps/" + this.deleteTarget.index, {
           method: "DELETE",
-          headers: {
-            "Content-Type": "application/json"
-          },
+          headers: await this.appHeaders(),
         }).then((r) => {
           if (r.status === 200) document.location.reload();
         });
@@ -987,17 +1021,17 @@
           this.editForm.detached[index] = path;
         });
       },
-      save() {
-        this.editForm["image-path"] = this.editForm["image-path"].toString().replace(/"/g, '');
-        apiFetch("./api/apps", {
-          method: "POST",
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(this.editForm),
-        }).then((r) => {
-          if (r.status === 200) document.location.reload();
-        });
+      async save() {
+        try {
+          this.editForm['image-path'] = (this.editForm['image-path'] || '').replace(/"/g, '');
+          const response = await apiFetch('./api/apps', {
+            method: 'POST', headers: await this.appHeaders(), body: JSON.stringify(this.editForm),
+          });
+          if (!response.ok) throw new Error((await response.json()).error || response.statusText);
+          document.location.reload();
+        } catch (error) {
+          this.saveError = error.message;
+        }
       },
       handleImageError(event) {
         // Hide the broken image and show placeholder instead
@@ -1020,6 +1054,8 @@
           this.sortMode = "default";
       },
       openEditModal() {
+        this.saveError = '';
+        if (this.consoleMode) this.editForm['console-profile'] ??= '';
         // Use $nextTick because if the edit version of the modal is created too early, it breaks...
         this.$nextTick(() => {
           Modal.getOrCreateInstance(this.$refs.editModal).show();

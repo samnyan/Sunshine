@@ -6,11 +6,13 @@ import AdapterNameSelector from './audiovideo/AdapterNameSelector.vue'
 import DisplayOutputSelector from './audiovideo/DisplayOutputSelector.vue'
 import DisplayDeviceOptions from "./audiovideo/DisplayDeviceOptions.vue";
 import DisplayModesSettings from "./audiovideo/DisplayModesSettings.vue";
+import ConsoleMediaInputs from "./audiovideo/ConsoleMediaInputs.vue";
 import Checkbox from "../../Checkbox.vue";
 
 const props = defineProps([
   'platform',
   'config',
+  'consoleMode',
 ])
 
 const config = ref(props.config)
@@ -18,8 +20,9 @@ const config = ref(props.config)
 
 <template>
   <div id="audio-video" class="config-page">
+    <ConsoleMediaInputs v-if="consoleMode" />
     <!-- Audio Sink -->
-    <div class="mb-3">
+    <div v-if="!consoleMode" class="mb-3">
       <label for="audio_sink" class="form-label">{{ $t('config.audio_sink') }}</label>
       <input type="text" class="form-control" id="audio_sink"
              :placeholder="$tp('config.audio_sink_placeholder', 'alsa_output.pci-0000_09_00.3.analog-stereo')"

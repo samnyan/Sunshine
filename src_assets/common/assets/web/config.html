@@ -104,6 +104,7 @@
 
       <!-- Audio/Video Tab -->
       <audio-video
+        :console-mode="consoleMode"
         v-if="currentTab === 'av'"
         :config="config"
         :platform="platform"
@@ -200,6 +201,7 @@
     data() {
       return {
         platform: "",
+        consoleMode: false,
         saved: false,
         restarted: false,
         config: null,
@@ -425,6 +427,8 @@
         .then((r) => {
           this.config = r;
           this.platform = this.config.platform;
+          this.consoleMode = this.config.consoleMode === true;
+          delete this.config.consoleMode;
 
           var app = document.getElementById("app");
           if (this.platform === "windows") {

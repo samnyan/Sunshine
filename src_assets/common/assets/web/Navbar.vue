@@ -47,6 +47,9 @@
                 {{ $t('navbar.troubleshoot') }}
               </a>
             </li>
+            <li v-if="consoleMode" class="nav-item">
+              <a class="nav-link" :class="{ active: consolePage }" href="./console">{{ $t('console_hosts.title') }}</a>
+            </li>
           </ul>
           <ul class="navbar-nav ms-auto mb-2 mb-lg-0">
             <li class="nav-item">
@@ -85,8 +88,12 @@
 import { CircleUserRound, Home, Info, Layers, Lock, LogOut, Settings, Shield, Star } from '@lucide/vue'
 import ThemeToggle from './ThemeToggle.vue'
 import Notification from './Notification.vue'
+import { apiFetch } from './fetch_utils'
 
 export default {
+  data() {
+    return { consoleMode: false, consolePage: location.pathname.replace(/\/$/, '').endsWith('/console') }
+  },
   components: {
     ThemeToggle,
     Notification,
@@ -104,6 +111,9 @@ export default {
     console.log("Header mounted!")
   },
   mounted() {
+    apiFetch('./api/config').then(response => response.ok ? response.json() : null)
+      .then(config => { this.consoleMode = config?.consoleMode === true })
+      .catch(() => {})
     const currentPath = globalThis.location.pathname.replace(/\/$/, '') || '/'
     const links = document.querySelectorAll('.navbar-sunshine a[href]')
 

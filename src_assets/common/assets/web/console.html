@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="auto">
+<head>
+  <%- header %>
+</head>
+<body id="app" v-cloak>
+  <Navbar></Navbar>
+  <main class="container py-4">
+    <h1>{{ $t('console_hosts.title') }}</h1>
+    <console-hosts></console-hosts>
+  </main>
+</body>
+<script type="module">
+  import { createApp } from 'vue'
+  import { initApp } from './init'
+  import Navbar from './Navbar.vue'
+  import ConsoleHosts from './ConsoleHosts.vue'
+
+  initApp(createApp({ components: { Navbar, ConsoleHosts } }))
+</script>
+</html>
