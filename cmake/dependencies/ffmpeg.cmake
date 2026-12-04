@@ -51,6 +51,15 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
         )
     endif()
 
+    # Source ZIPs omit Git metadata. Use the tag recorded when the release was packaged.
+    if(NOT FFMPEG_RELEASE_TAG AND EXISTS "${CMAKE_SOURCE_DIR}/CONSOLE-SOURCE.json")
+        file(READ "${CMAKE_SOURCE_DIR}/CONSOLE-SOURCE.json" _console_source_manifest)
+        string(JSON _source_tag ERROR_VARIABLE _tag_error GET "${_console_source_manifest}" ffmpeg_release)
+        if(NOT _tag_error AND _source_tag MATCHES "^v[0-9]+[.][0-9]+[.][0-9]+$")
+            set(FFMPEG_RELEASE_TAG "${_source_tag}")
+        endif()
+    endif()
+
     # Set GitHub release URL
     set(FFMPEG_GITHUB_REPO "LizardByte/build-deps")
     if(FFMPEG_RELEASE_TAG)

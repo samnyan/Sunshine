@@ -1,0 +1,8 @@
+services:
+  sunshine:
+    devices:
+      - "${VIDEO_DEVICE:?Set VIDEO_DEVICE to the V4L2 capture node}:/dev/console-video"
+    group_add:
+      - "${VIDEO_GID:?Set VIDEO_GID to the numeric group of VIDEO_DEVICE}"
+    environment:
+      SUNSHINE_CONSOLE_VIDEO_DEVICE: /dev/console-video

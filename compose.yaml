@@ -1,0 +1,20 @@
+# Linux headless host. From this directory, run: docker compose up -d
+name: sunshine-console
+
+services:
+  sunshine:
+    extends:
+      file: docker/nas/compose.yaml
+      service: sunshine
+    image: ${SUNSHINE_CONSOLE_IMAGE:-sunshine-console:local}
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: ${SUNSHINE_CONSOLE_DOCKERFILE:-docker/debian.dockerfile}
+      target: sunshine-console
+      args:
+        TAG: '24.04'
+        SUNSHINE_ENABLE_CONSOLE: 'ON'
+
+volumes:
+  sunshine-config:

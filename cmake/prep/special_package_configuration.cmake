@@ -25,6 +25,9 @@ elseif(UNIX)
 
     # configure service
     configure_file(packaging/linux/app-${PROJECT_FQDN}.service.in app-${PROJECT_FQDN}.service @ONLY)
+    if(SUNSHINE_ENABLE_CONSOLE)
+        configure_file(packaging/linux/sunshine-console.service.in sunshine-console.service @ONLY)
+    endif()
 
     # configure kwin desktop permission file
     if (${SUNSHINE_ENABLE_KWIN})

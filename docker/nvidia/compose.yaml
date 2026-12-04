@@ -1,0 +1,6 @@
+# Use this directory on NVIDIA hosts whose default Docker runtime is runc.
+name: sunshine-console
+include:
+  - path:
+      - ../../compose.yaml
+      - ../compose.nvidia.yaml

@@ -8,7 +8,8 @@
 !/.rstcheck.cfg
 
 # ignore repo directories and files
-docker/
+docker/*
+!docker/console-entrypoint.sh
 gh-pages-template/
 scripts/
 tools/
@@ -21,6 +22,8 @@ crowdin.yml
 build/
 cmake-*/
 venv/
+**/node_modules/
 
 # ignore artifacts
 artifacts/
+console-source*.zip

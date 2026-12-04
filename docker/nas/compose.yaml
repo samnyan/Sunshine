@@ -1,0 +1,42 @@
+# Linux amd64 NAS. From this directory, run: docker compose up -d
+name: sunshine-console
+
+services:
+  sunshine:
+    image: ${SUNSHINE_CONSOLE_IMAGE:-ghcr.io/samnyan/sunshine-console:console}
+    network_mode: host
+    hostname: ${SUNSHINE_HOSTNAME:-sunshine-console}
+    restart: unless-stopped
+    command: ["capture=console"]
+    # An empty value uses the Docker daemon's configured runtime.
+    runtime: ${SUNSHINE_CONTAINER_RUNTIME:-}
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
+    # The entrypoint resolves the host's numeric media groups, then drops privileges.
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, SETPCAP]
+    security_opt:
+      - no-new-privileges:true
+    device_cgroup_rules:
+      - 'c 81:* rw'   # V4L2 capture cards
+      - 'c 116:* rw'  # ALSA audio devices
+      - 'c 226:* rw'  # DRM render nodes (VAAPI)
+    volumes:
+      - sunshine-config:/home/lizard/.config/sunshine
+      # Keep the host device tree live so newly attached capture cards appear on refresh.
+      - type: bind
+        source: /dev
+        target: /dev/console-host
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /etc/group
+        target: /run/console-host-group
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  sunshine-config:

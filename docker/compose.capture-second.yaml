@@ -1,0 +1,4 @@
+services:
+  sunshine:
+    devices:
+      - "${VIDEO_DEVICE_2:?Set VIDEO_DEVICE_2 to the second V4L2 capture node}:/dev/video1"

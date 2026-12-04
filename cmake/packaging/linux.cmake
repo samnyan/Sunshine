@@ -42,6 +42,10 @@ else()
     if(SYSTEMD_FOUND)
         install(FILES "${CMAKE_CURRENT_BINARY_DIR}/app-${PROJECT_FQDN}.service"
                 DESTINATION "${SYSTEMD_USER_UNIT_INSTALL_DIR}")
+        if(SUNSHINE_ENABLE_CONSOLE)
+            install(FILES "${CMAKE_CURRENT_BINARY_DIR}/sunshine-console.service"
+                    DESTINATION "${SYSTEMD_USER_UNIT_INSTALL_DIR}")
+        endif()
         install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/linux/misc/60-sunshine.conf"
                 DESTINATION "${SYSTEMD_MODULES_LOAD_DIR}")
     endif()
@@ -87,6 +91,20 @@ set(CPACK_RPM_USER_FILELIST "%caps(cap_sys_admin,cap_sys_nice+p) ${SUNSHINE_EXEC
 
 # Dependencies
 set(CPACK_DEB_COMPONENT_INSTALL ON)
+if(LINUX AND SUNSHINE_ENABLE_CONSOLE)
+    set(CHIAKI_LICENSE_DIR "${CMAKE_INSTALL_DATAROOTDIR}/licenses/${CMAKE_PROJECT_NAME}")
+    set(CHIAKI_SOURCE_DIR "${CMAKE_SOURCE_DIR}/third-party/chiaki-ng")
+    install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" DESTINATION "${CHIAKI_LICENSE_DIR}" RENAME sunshine.txt)
+    install(FILES "${CHIAKI_SOURCE_DIR}/third-party/curl/COPYING" DESTINATION "${CHIAKI_LICENSE_DIR}" RENAME curl.txt)
+    install(FILES "${CHIAKI_SOURCE_DIR}/LICENSES/AGPL-3.0-only-OpenSSL.txt"
+            DESTINATION "${CHIAKI_LICENSE_DIR}" RENAME chiaki-ng.txt)
+    install(FILES "${CHIAKI_SOURCE_DIR}/third-party/nanopb/LICENSE.txt"
+            DESTINATION "${CHIAKI_LICENSE_DIR}" RENAME nanopb.txt)
+    install(FILES "${CHIAKI_SOURCE_DIR}/third-party/jerasure/License.txt"
+            DESTINATION "${CHIAKI_LICENSE_DIR}" RENAME jerasure.txt)
+    install(FILES "${CHIAKI_SOURCE_DIR}/third-party/gf-complete/License.txt"
+            DESTINATION "${CHIAKI_LICENSE_DIR}" RENAME gf-complete.txt)
+endif()
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "\
             ${CPACK_DEB_PLATFORM_PACKAGE_DEPENDS} \
             debianutils, \

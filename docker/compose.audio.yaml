@@ -1,0 +1,8 @@
+services:
+  sunshine:
+    devices:
+      - /dev/snd:/dev/snd
+    group_add:
+      - "${AUDIO_GID:?Set AUDIO_GID to the numeric group of the ALSA capture devices}"
+    environment:
+      SUNSHINE_CONSOLE_AUDIO_DEVICE: "${AUDIO_DEVICE:-}"

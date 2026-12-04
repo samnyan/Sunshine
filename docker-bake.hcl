@@ -78,6 +78,21 @@ target "ubuntu-24-04" {
   }
 }
 
+target "console-ubuntu-24-04" {
+  inherits = ["_sunshine"]
+  no-cache = false
+  target = "sunshine-console"
+  platforms = ["linux/amd64"]
+  tags = ["sunshine-console:local"]
+  args = {
+    TAG = "24.04"
+    SUNSHINE_ENABLE_CONSOLE = "ON"
+  }
+  labels = {
+    "dev.lizardbyte.image.variant" = "console-ubuntu-24.04"
+  }
+}
+
 target "ubuntu-26-04" {
   inherits = ["_sunshine"]
   args = {

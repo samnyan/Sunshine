@@ -1,0 +1,9 @@
+# Compatibility entry point for local builds and device overrides.
+services:
+  sunshine:
+    extends:
+      file: compose.yaml
+      service: sunshine
+
+volumes:
+  sunshine-config:

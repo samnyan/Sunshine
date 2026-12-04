@@ -1,0 +1,6 @@
+# Request the NVIDIA Container Toolkit on Linux hosts with an NVIDIA GPU.
+name: sunshine-console
+include:
+  - path:
+      - ../compose.yaml
+      - ../../compose.nvidia.yaml

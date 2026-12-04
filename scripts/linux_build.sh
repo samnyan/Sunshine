@@ -276,6 +276,9 @@ shift $((OPTIND -1))
 dependencies=()
 
 function add_arch_deps() {
+  if [[ "${SUNSHINE_ENABLE_CONSOLE:-OFF}" == "ON" ]]; then
+    dependencies+=("alsa-lib" "libde265" "libevent" "libjpeg-turbo" "json-c" "openh264" "protobuf" "python-protobuf")
+  fi
   dependencies+=(
     'appstream-glib'
     'avahi'
@@ -329,6 +332,9 @@ function add_arch_deps() {
 }
 
 function add_debian_based_deps() {
+  if [[ "${SUNSHINE_ENABLE_CONSOLE:-OFF}" == "ON" ]]; then
+    dependencies+=("libasound2-dev" "libavahi-core-dev" "libde265-dev" "libevent-dev" "libjpeg-dev" "libjson-c-dev" "libopenh264-dev" "protobuf-compiler" "python3-protobuf")
+  fi
   dependencies+=(
     "appstream"
     "appstream-util"
@@ -374,6 +380,7 @@ function add_debian_based_deps() {
     "systemd"
     "udev"
     "wget"  # necessary for cuda install with `run` file
+    "xauth"  # used by xvfb-run for the Linux Docker test suite
     "xvfb"  # necessary for headless unit testing
   )
 
@@ -440,6 +447,9 @@ function add_ubuntu_deps() {
 }
 
 function add_fedora_deps() {
+  if [[ "${SUNSHINE_ENABLE_CONSOLE:-OFF}" == "ON" ]]; then
+    dependencies+=("alsa-lib-devel" "avahi-devel" "libde265-devel" "libevent-devel" "libjpeg-turbo-devel" "json-c-devel" "openh264-devel" "protobuf-compiler" "python3-protobuf")
+  fi
   dependencies+=(
     "appstream"
     "cmake"
@@ -714,6 +724,7 @@ function run_step_cmake() {
     "-DCMAKE_INSTALL_PREFIX=/usr"
     "-DSUNSHINE_ASSETS_DIR=share/sunshine"
     "-DSUNSHINE_EXECUTABLE_PATH=/usr/bin/sunshine"
+    "-DSUNSHINE_ENABLE_CONSOLE=${SUNSHINE_ENABLE_CONSOLE:-OFF}"
     "-DSUNSHINE_ENABLE_DRM=ON"
     "-DSUNSHINE_ENABLE_KWIN=ON"
     "-DSUNSHINE_ENABLE_PORTAL=ON"
@@ -725,15 +736,19 @@ function run_step_cmake() {
     cmake_args+=("-DSUNSHINE_BUILD_APPIMAGE=ON")
   fi
 
+  if [[ "${SUNSHINE_ENABLE_CONSOLE:-OFF}" == "ON" ]]; then
+    cmake_args+=("-DSUNSHINE_ENABLE_TRAY=OFF")
+  fi
+
   # Publisher metadata
   if [[ -n "$publisher_name" ]]; then
-    cmake_args+=("-DSUNSHINE_PUBLISHER_NAME='${publisher_name}'")
+    cmake_args+=("-DSUNSHINE_PUBLISHER_NAME=${publisher_name}")
   fi
   if [[ -n "$publisher_website" ]]; then
-    cmake_args+=("-DSUNSHINE_PUBLISHER_WEBSITE='${publisher_website}'")
+    cmake_args+=("-DSUNSHINE_PUBLISHER_WEBSITE=${publisher_website}")
   fi
   if [[ -n "$publisher_issue_url" ]]; then
-    cmake_args+=("-DSUNSHINE_PUBLISHER_ISSUE_URL='${publisher_issue_url}'")
+    cmake_args+=("-DSUNSHINE_PUBLISHER_ISSUE_URL=${publisher_issue_url}")
   fi
 
   # Handle doxygen docs flag

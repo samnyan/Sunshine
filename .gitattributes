@@ -3,3 +3,4 @@ Dockerfile text eol=lf
 *.dockerfile text eol=lf
 *flatpak-lint-*.json text eol=lf
 *.sh text eol=lf
+src_assets/linux/misc/postinst text eol=lf

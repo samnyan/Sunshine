@@ -1,0 +1,7 @@
+services:
+  sunshine:
+    devices:
+      - "${RENDER_NODE:-/dev/dri/renderD128}:/dev/dri/renderD128"
+    group_add:
+      - "${RENDER_GID:?Set RENDER_GID to the numeric group of the host render node}"
+    command: ["capture=console", "encoder=vaapi", "adapter_name=/dev/dri/renderD128"]

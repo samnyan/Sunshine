@@ -1,0 +1,15 @@
+[Unit]
+Description=Sunshine Console headless streaming host
+After=network-online.target
+Conflicts=app-dev.lizardbyte.app.Sunshine.service
+
+[Service]
+Type=simple
+ExecStart=@SUNSHINE_EXECUTABLE_PATH@ capture=console
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
